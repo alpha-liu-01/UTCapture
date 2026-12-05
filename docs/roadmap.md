@@ -5,9 +5,8 @@ scrcpy. It is meant for anyone running Ubuntu Touch, not only for one phone, and
 
 Background and first measurements on the OnePlus Ace 5: [screen-capture.md](screen-capture.md).
 
-Status (2026-12-04): M0 and M1 done ([m0/](m0/README.md), [m1/](m1/README.md)). M2 in progress
-([m2/](m2/README.md)): the native server is done on the Ace 5 and `pc/utcapture` uses it; the second
-device (Stone) is next. The compositor's
+Status (2026-12-05): M0 and M1 done ([m0/](m0/README.md), [m1/](m1/README.md)). M2 done
+([m2/](m2/README.md)): the native Rust server, used by `pc/utcapture`, on the Ace 5 and Stone. Next: M3. The compositor's
 per-session leak (M1) is fixed in the Ace 5's port (giuliac-ut); other devices keep it until UBports
 takes the patches.
 
@@ -128,6 +127,12 @@ but the driver's dma-buf-only quirks are easier in a few hundred lines of our ow
   Mir 1.8).
 
 **Done when:** the M1 PC script works with the native server on the Ace 5 and on at least one other device
+
+Result ([m2/](m2/README.md)): `utcapture-server` captures into its own buffers through Mir's client
+API, converts to NV12 on the GPU straight into the encoder's buffers, and serves MPEG-TS with its own
+TCP output. Ace 5: 1080x2374 at 60 fps, capture chain 20% of one core (M1: 172%), delay about 51 to 69
+ms. Stone (SM4375, kernel 5.4 msm_vidc): 864x1920 at 60 fps, 48%, 64 ms. Portable fallbacks for GPUs
+without `GL_EXT_YUV_target` and kernels without DMA heaps; `--probe` and `--rotate`.
 with a different encoder path.
 
 ### M3: scrcpy as the PC client

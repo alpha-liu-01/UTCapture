@@ -219,7 +219,9 @@ fn ensure_static_tls() {
     let new = if cur.is_empty() { STATIC_TLS_VALUE.to_string() } else { format!("{cur}:{STATIC_TLS_VALUE}") };
     let mut args = std::env::args_os();
     let argv0 = args.next().unwrap_or_default();
-    let err = std::process::Command::new("/proc/self/exe").arg0(argv0).args(args).env("GLIBC_TUNABLES", new).exec();
+    // The real path, not /proc/self/exe, so the process keeps its name (pkill -x, ps).
+    let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+    let err = std::process::Command::new(exe).arg0(argv0).args(args).env("GLIBC_TUNABLES", new).exec();
     log!("cannot restart with {STATIC_TLS_VALUE}: {err}");
 }
 
@@ -427,7 +429,8 @@ fn open_encoder(args: &Args, mir: &mut Mir, device: &str, w: u32, h: u32, buffer
         match std::fs::File::open(&args.dma_heap) {
             Ok(f) => Some(f),
             Err(e) => {
-                log!("no DMA heap {} ({e}); coded buffers from gralloc", args.dma_heap);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| log!("no DMA heap {} ({e}); coded buffers from gralloc", args.dma_heap));
                 None
             }
         }
@@ -473,6 +476,38 @@ fn open_encoder(args: &Args, mir: &mut Mir, device: &str, w: u32, h: u32, buffer
         },
         &mut alloc,
     )
+}
+
+/// Opens the encoder at the encoded size (w, h), or, if it does not take that size (Stone's takes
+/// at most 1920 either way), at the same picture smaller. Returns the encoder, the capture size and
+/// the encoded size.
+type Fitted = (Encoder, (u32, u32), (u32, u32));
+fn open_fitting(args: &Args, mir: &mut Mir, device: &str, (w, h): (u32, u32), buffers: u32) -> Result<Fitted> {
+    let mut sizes = vec![(w, h)];
+    for limit in [3840, 2560, 1920, 1600, 1280] {
+        let long = w.max(h);
+        if long > limit {
+            let f = limit as f64 / long as f64;
+            let even = |v: u32| ((v as f64 * f / 2.0).round() as u32) * 2;
+            sizes.push((even(w), even(h)));
+        }
+    }
+    let mut first_err = None;
+    for (i, &(tw, th)) in sizes.iter().enumerate() {
+        match open_encoder(args, mir, device, tw, th, buffers) {
+            Ok(e) => {
+                if i > 0 {
+                    log!("the encoder does not take {w}x{h}; using {tw}x{th}");
+                }
+                let captured = if args.rotate % 180 == 90 { (th, tw) } else { (tw, th) };
+                return Ok((e, captured, (tw, th)));
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    Err(first_err.unwrap())
 }
 
 fn mode_name(m: Mode) -> &'static str {
@@ -612,7 +647,7 @@ fn run() -> Result<()> {
         args.rotate,
         args.fps
     );
-    let enc = open_encoder(&args, &mut mir, &device, w, h, args.buffers)?;
+    let (enc, (cw, ch), (w, h)) = open_fitting(&args, &mut mir, &device, (w, h), args.buffers)?;
 
     let source_kind = if args.source == SourceArg::Test { Source::TestPattern } else { Source::Screen };
     let mut gpu = Gpu::new(w, h)?;
@@ -628,7 +663,7 @@ fn run() -> Result<()> {
         None
     };
     log!(
-        "GPU {}: {} raw buffers of {} bytes (stride {}, chroma at {}), conversion {}, {:?}; encoder low latency: {}; screen orientation {}",
+        "GPU {}: {} raw buffers of {} bytes (stride {}, chroma at {}), conversion {}, {:?}; encoder takes {}, low latency: {}; screen orientation {}",
         gpu.info.renderer,
         targets.len(),
         enc.raw_size,
@@ -636,13 +671,13 @@ fn run() -> Result<()> {
         enc.uv_offset,
         mode_name(mode),
         args.matrix,
+        enc.import(),
         enc.low_latency.as_deref().unwrap_or("no"),
         screen.orientation
     );
     gpu.release_current();
     let cap = Capture { mir, gpu, source, targets };
 
-    let out = Arc::new(Output::new(args.codec, args.container, args.ts_alignment, &args.listen, args.port)?);
     let sh = Arc::new(Shared {
         args,
         enc,
@@ -651,36 +686,37 @@ fn run() -> Result<()> {
         finishing: AtomicBool::new(false),
         base_ns: AtomicU64::new(0),
     });
-    {
-        let s = sh.clone();
-        out.sink.connect("client-added", false, move |_| {
-            let n = s.stats.clients.fetch_add(1, Relaxed) + 1;
-            log!("viewer connected ({n} now)");
-            s.enc.request_keyframe();
-            None
-        });
-        let s = sh.clone();
-        out.sink.connect("client-socket-removed", false, move |_| {
-            let n = (s.stats.clients.fetch_sub(1, Relaxed) - 1).max(0);
-            log!("viewer left ({n} now)");
-            None
-        });
-    }
+    let out = {
+        let (s1, s2) = (sh.clone(), sh.clone());
+        let a = &sh.args;
+        Arc::new(Output::new(
+            a.codec,
+            a.container,
+            a.ts_alignment,
+            &a.listen,
+            a.port,
+            move |joined, n| {
+                s1.stats.clients.store(n as i64, Relaxed);
+                if joined {
+                    log!("viewer connected ({n} now)");
+                    s1.enc.request_keyframe();
+                } else {
+                    log!("viewer left ({n} now)");
+                }
+            },
+            // With --timing: how long the parser and the muxer held the frames pushed since.
+            move || {
+                if s2.args.timing {
+                    let mut tm = s2.timing.lock().unwrap();
+                    let now = Instant::now();
+                    while let Some(t) = tm.pushed.pop_front() {
+                        tm.sent.push((now - t).as_secs_f64() * 1e3);
+                    }
+                }
+            },
+        )?)
+    };
 
-    if sh.args.timing {
-        // The first buffer reaching the TCP sink after frames were pushed: how long the parser and
-        // the muxer held them.
-        let s = sh.clone();
-        let pad = out.sink.static_pad("sink").context("no sink pad")?;
-        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-            let mut tm = s.timing.lock().unwrap();
-            let now = Instant::now();
-            while let Some(t) = tm.pushed.pop_front() {
-                tm.sent.push((now - t).as_secs_f64() * 1e3);
-            }
-            gst::PadProbeReturn::Ok
-        });
-    }
     let main_loop = glib::MainLoop::new(None, false);
     let bus = out.pipeline.bus().context("no bus")?;
     let ml = main_loop.clone();
@@ -818,11 +854,14 @@ fn probe(args: &Args) -> Result<()> {
         println!("encoder: {} {}: {:?}, raw {}", e.path, e.driver, e.codecs, e.raw_formats.join(" "));
     }
     let device = args.encoder.clone().or_else(|| encoders.iter().find(|e| e.codecs.contains(&args.codec)).map(|e| e.path.clone()));
-    let enc = device.as_deref().zip(mir.as_mut()).and_then(|(d, m)| match open_encoder(args, m, d, w, h, 2) {
-        Ok(e) => {
+    let (mut cw, mut ch, mut w, mut h) = (cw, ch, w, h);
+    let enc = device.as_deref().zip(mir.as_mut()).and_then(|(d, m)| match open_fitting(args, m, d, (w, h), 2) {
+        Ok((e, c, o)) => {
+            (cw, ch, w, h) = (c.0, c.1, o.0, o.1);
             println!(
-                "encoder {d} at {w}x{h} {:?}: opens; raw stride {}, chroma at {}, {} bytes, {} raw slots; low latency: {}",
+                "encoder {d} at {w}x{h} {:?}: opens; takes {}; raw stride {}, chroma at {}, {} bytes, {} raw slots; low latency: {}",
                 args.codec,
+                e.import(),
                 e.stride,
                 e.uv_offset,
                 e.raw_size,

@@ -51,6 +51,7 @@ const DMA_BUF_SYNC_END: u64 = 4;
 
 const CAPTURE_MPLANE: u32 = 9;
 const OUTPUT_MPLANE: u32 = 10;
+const MEMORY_USERPTR: u32 = 2;
 const MEMORY_DMABUF: u32 = 4;
 const BUF_FLAG_KEYFRAME: u32 = 0x0000_0008;
 const BUF_FLAG_LAST: u32 = 0x0010_0000;
@@ -74,6 +75,8 @@ const XFER_FUNC_709: u8 = 1;
 const VIDIOC_QUERYCAP: u64 = ioc(2, b'V', 0, 104);
 const VIDIOC_ENUM_FMT: u64 = iowr(b'V', 2, 64);
 const CAP_VIDEO_M2M_MPLANE: u32 = 0x0000_4000;
+const CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x0000_1000;
+const CAP_VIDEO_OUTPUT_MPLANE: u32 = 0x0000_2000;
 
 const VIDIOC_QUERYCTRL: u64 = iowr(b'V', 36, 68);
 const CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
@@ -107,20 +110,32 @@ fn fourcc_str(f: u32) -> String {
     String::from_utf8_lossy(&f.to_le_bytes()).into_owned()
 }
 
-/// The controls of a device: (id, name, maximum).
+/// The controls of a device: (id, name, maximum). Older msm_vidc (kernel 5.4) cannot enumerate
+/// (no V4L2_CTRL_FLAG_NEXT_CTRL), so then the codec range and msm_vidc's vendor range are asked id
+/// by id.
 fn controls(fd: RawFd) -> Vec<(u32, String, i32)> {
+    let query = |id: u32| {
+        let mut q = [0u8; 68];
+        put32(&mut q, 0, id);
+        ioctl(fd, VIDIOC_QUERYCTRL, q.as_mut_ptr()).ok().map(|()| q)
+    };
+    let entry = |q: &[u8; 68]| {
+        let name = String::from_utf8_lossy(&q[8..40]).trim_end_matches('\0').to_string();
+        (get32(q, 0), name, get32(q, 44) as i32)
+    };
     let mut v = Vec::new();
     let mut id = 0;
-    loop {
-        let mut q = [0u8; 68];
-        put32(&mut q, 0, id | CTRL_FLAG_NEXT_CTRL);
-        if ioctl(fd, VIDIOC_QUERYCTRL, q.as_mut_ptr()).is_err() {
-            break;
-        }
+    while let Some(q) = query(id | CTRL_FLAG_NEXT_CTRL) {
         id = get32(&q, 0);
         if get32(&q, 4) != CTRL_TYPE_CLASS {
-            let name = String::from_utf8_lossy(&q[8..40]).trim_end_matches('\0').to_string();
-            v.push((id, name, get32(&q, 44) as i32));
+            v.push(entry(&q));
+        }
+    }
+    if v.is_empty() {
+        for id in (0x0099_0900..0x0099_0c00).chain(0x0099_2000..0x0099_2200) {
+            if let Some(q) = query(id).filter(|q| get32(q, 4) != CTRL_TYPE_CLASS && get32(q, 64) & 1 == 0) {
+                v.push(entry(&q));
+            }
         }
     }
     v
@@ -149,7 +164,13 @@ pub fn find_encoders() -> Vec<EncoderInfo> {
         };
         let fd = file.as_raw_fd();
         let mut cap = [0u8; 104];
-        if ioctl(fd, VIDIOC_QUERYCAP, cap.as_mut_ptr()).is_err() || get32(&cap, 88) & CAP_VIDEO_M2M_MPLANE == 0 {
+        if ioctl(fd, VIDIOC_QUERYCAP, cap.as_mut_ptr()).is_err() {
+            continue;
+        }
+        // Newer msm_vidc says memory-to-memory; the 5.4 one has the two queues as separate flags.
+        let caps = get32(&cap, 88);
+        let both = CAP_VIDEO_CAPTURE_MPLANE | CAP_VIDEO_OUTPUT_MPLANE;
+        if caps & CAP_VIDEO_M2M_MPLANE == 0 && caps & both != both {
             continue;
         }
         let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches('\0').to_string();
@@ -252,6 +273,8 @@ pub struct Encoder {
     pub raw_slots: u32,
     /// The name of the low-latency control, if one was switched on.
     pub low_latency: Option<String>,
+    /// How buffers are imported: MEMORY_DMABUF, or MEMORY_USERPTR the msm_vidc 5.4 way.
+    memory: u32,
     coded: Vec<CodedBuf>,
 }
 
@@ -297,21 +320,51 @@ impl Encoder {
             0 => c.width,
             s => s,
         };
-        // Qualcomm's NV12: the chroma plane follows the luma plane padded to 32 lines.
-        let uv_offset = stride * c.height.div_ceil(32) * 32;
+        // Qualcomm's NV12: the chroma plane follows the luma plane, padded. msm_vidc reports the
+        // padded line count in plane_fmt[0].reserved[0] (VENUS_Y_SCANLINES; 2048 for 1920 lines on
+        // Stone, whose kernel 5.4 driver aligns to 512); without it, assume 32 lines.
+        let scanlines = u16::from_le_bytes([f[8 + 28], f[8 + 29]]) as u32;
+        let scanlines = if scanlines >= c.height { scanlines } else { c.height.div_ceil(32) * 32 };
+        let uv_offset = stride * scanlines;
 
         let mut f = [0u8; FMT_SIZE];
         put32(&mut f, 0, CAPTURE_MPLANE);
         ioctl(v, VIDIOC_G_FMT, f.as_mut_ptr()).context("encoder: coded format")?;
-        let coded_size = get32(&f, 8 + 20) as usize;
+        // Buffer lengths in 4 KiB pages (msm_vidc on kernel 5.4 refuses others).
+        let coded_size = (get32(&f, 8 + 20) as usize).div_ceil(4096) * 4096;
 
         let mut p = [0u8; PARM_SIZE];
         put32(&mut p, 0, OUTPUT_MPLANE);
         put32(&mut p, 12, 1);
         put32(&mut p, 16, c.fps);
-        ioctl(v, VIDIOC_S_PARM, p.as_mut_ptr()).context("encoder: frame rate")?;
+        let parm = ioctl(v, VIDIOC_S_PARM, p.as_mut_ptr());
 
-        let mut enc = Encoder { fd, stride, uv_offset, raw_size, raw_slots: 0, low_latency: None, coded: Vec::new() };
+        let mut enc = Encoder {
+            fd,
+            stride,
+            uv_offset,
+            raw_size,
+            raw_slots: 0,
+            low_latency: None,
+            memory: MEMORY_DMABUF,
+            coded: Vec::new(),
+        };
+        if let Err(e) = parm {
+            // The kernel 5.4 msm_vidc has no S_PARM; it takes the frame rate and the operating rate
+            // (which sets the clocks) as controls, in 16.16 fixed point:
+            // V4L2_CID_MPEG_VIDC_VIDEO_FRAME_RATE (base + 119) and ..._OPERATING_RATE (base + 53),
+            // techpack/video/include/uapi/vidc/media/msm_vidc_utils.h.
+            let ctrls = controls(enc.fd.as_raw_fd());
+            let has = |id: u32| ctrls.iter().any(|c| c.0 == id);
+            if ctrls.iter().all(|c| c.1.is_empty()) && has(0x0099_2077) && has(0x0099_2035) {
+                let q16 = (c.fps << 16) as i32;
+                if !(enc.ctrl(0x0099_2077, q16) && enc.ctrl(0x0099_2035, q16)) {
+                    bail!("encoder: cannot set the frame rate");
+                }
+            } else {
+                return Err(e).context("encoder: frame rate");
+            }
+        }
         enc.ctrl(CID_BITRATE_MODE, 0);
         enc.ctrl(CID_BITRATE, c.bitrate as i32);
         enc.ctrl(CID_GOP_SIZE, c.gop_frames.max(1) as i32);
@@ -319,17 +372,37 @@ impl Encoder {
         if c.codec == Codec::H264 {
             enc.ctrl(CID_H264_PROFILE, 4);
         }
+        {
+            // The kernel 5.4 msm_vidc ignores the colour fields of the raw format; it takes the
+            // stream's colour description (VUI codes) as controls: COLOR_SPACE (primaries),
+            // FULL_RANGE, TRANSFER_CHARS, MATRIX_COEFFS = V4L2_CID_MPEG_MSM_VIDC_BASE + 60..63.
+            let ctrls = controls(enc.fd.as_raw_fd());
+            let ids = [0x0099_203c, 0x0099_203d, 0x0099_203e, 0x0099_203f];
+            if ctrls.iter().all(|c| c.1.is_empty()) && ids.iter().all(|id| ctrls.iter().any(|c| c.0 == *id)) {
+                let code = if c.bt709 { 1 } else { 6 }; // H.264/HEVC VUI: 1 BT.709, 6 BT.601 (525)
+                enc.ctrl(0x0099_203c, code);
+                enc.ctrl(0x0099_203d, 0);
+                enc.ctrl(0x0099_203e, code);
+                enc.ctrl(0x0099_203f, code);
+            }
+        }
         if c.low_latency {
             // msm_vidc calls it LOWLATENCY_MODE (SM8650) or "Low Latency Mode"; 0..1.
             let ctrls = controls(enc.fd.as_raw_fd());
-            let found = ctrls.iter().find(|(_, name, max)| {
+            let mut found = ctrls.iter().find(|(_, name, max)| {
                 let n = name.to_lowercase().replace(['_', ' '], "");
                 *max == 1 && n.contains("lowlatency")
             });
+            // The kernel 5.4 msm_vidc answers VIDIOC_QUERYCTRL without names; there the control is
+            // V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_MODE, V4L2_CID_MPEG_MSM_VIDC_BASE + 56
+            // (techpack/video/include/uapi/vidc/media/msm_vidc_utils.h).
+            if found.is_none() && ctrls.iter().all(|c| c.1.is_empty()) {
+                found = ctrls.iter().find(|c| c.0 == 0x0099_2038 && c.2 == 1);
+            }
             match found {
                 Some((id, name, _)) => {
                     if enc.ctrl(*id, 1) {
-                        enc.low_latency = Some(name.clone());
+                        enc.low_latency = Some(if name.is_empty() { format!("{id:#x}") } else { name.clone() });
                     }
                 }
                 None => crate::log!("encoder: no low-latency mode"),
@@ -385,12 +458,19 @@ impl Encoder {
         }
     }
 
-    fn reqbufs(&self, buftype: u32, count: u32) -> Result<u32> {
+    fn reqbufs(&mut self, buftype: u32, count: u32) -> Result<u32> {
         let mut b = [0u8; REQBUFS_SIZE];
         put32(&mut b, 0, count);
         put32(&mut b, 4, buftype);
-        put32(&mut b, 8, MEMORY_DMABUF);
-        ioctl(self.fd.as_raw_fd(), VIDIOC_REQBUFS, b.as_mut_ptr()).context("encoder: buffers")?;
+        put32(&mut b, 8, self.memory);
+        let r = ioctl(self.fd.as_raw_fd(), VIDIOC_REQBUFS, b.as_mut_ptr());
+        if r.is_err() && self.memory == MEMORY_DMABUF && buftype == OUTPUT_MPLANE {
+            // The kernel 5.4 msm_vidc imports dma-bufs its own way: USERPTR queues, with each
+            // buffer's fd in its plane's reserved[0] (see qbuf).
+            self.memory = MEMORY_USERPTR;
+            return self.reqbufs(buftype, count);
+        }
+        r.context("encoder: buffers")?;
         Ok(get32(&b, 0))
     }
 
@@ -399,12 +479,20 @@ impl Encoder {
         put32(&mut plane, 0, bytesused);
         put32(&mut plane, 4, length);
         put32(&mut plane, 8, fd as u32);
+        if self.memory == MEMORY_USERPTR {
+            // msm_vidc (kernel 5.4) reads the fd from reserved[MSM_VIDC_BUFFER_FD] and the offset
+            // from reserved[MSM_VIDC_DATA_OFFSET] (msm_vidc_utils.h) into m.fd before vb2 sees
+            // the buffer; m.userptr only has to be the same for the same buffer.
+            put64(&mut plane, 8, fd as u64);
+            put32(&mut plane, 20, fd as u32);
+            put32(&mut plane, 24, 0);
+        }
         let mut b = [0u8; BUF_SIZE];
         put32(&mut b, 0, index);
         put32(&mut b, 4, buftype);
         put64(&mut b, 24, ts_us / 1_000_000);
         put64(&mut b, 32, ts_us % 1_000_000);
-        put32(&mut b, 60, MEMORY_DMABUF);
+        put32(&mut b, 60, self.memory);
         put64(&mut b, 64, plane.as_mut_ptr() as u64);
         put32(&mut b, 72, 1);
         ioctl(self.fd.as_raw_fd(), VIDIOC_QBUF, b.as_mut_ptr())
@@ -415,7 +503,7 @@ impl Encoder {
         let mut plane = [0u8; PLANE_SIZE];
         let mut b = [0u8; BUF_SIZE];
         put32(&mut b, 4, buftype);
-        put32(&mut b, 60, MEMORY_DMABUF);
+        put32(&mut b, 60, self.memory);
         put64(&mut b, 64, plane.as_mut_ptr() as u64);
         put32(&mut b, 72, 1);
         match ioctl(self.fd.as_raw_fd(), VIDIOC_DQBUF, b.as_mut_ptr()) {
@@ -479,6 +567,11 @@ impl Encoder {
             self.queue_coded(idx)?;
         }
         Ok(Some(Coded { data, ts_us, key: flags & BUF_FLAG_KEYFRAME != 0, last }))
+    }
+
+    /// How the encoder takes buffers, for the log.
+    pub fn import(&self) -> &'static str {
+        if self.memory == MEMORY_DMABUF { "dma-buf" } else { "dma-buf fds in USERPTR planes (msm_vidc 5.4)" }
     }
 
     pub fn request_keyframe(&self) {

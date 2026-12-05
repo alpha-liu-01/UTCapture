@@ -40,7 +40,7 @@ library, EGL and GLES are loaded with `dlopen`** ([`dl.rs`](../../server/src/dl.
 | [`mir.rs`](../../server/src/mir.rs) | Mir client: connect to `/run/mir_socket`, the screen's output, a capture session without buffers, `capture_to_buffer_sync`, Android buffer allocation (with stage 1's format fix) |
 | [`gpu.rs`](../../server/src/gpu.rs) | EGL (no surface), the captured buffer as an external texture, one framebuffer per NV12 buffer, the shader: RGB to Y'CbCr (`GL_EXT_YUV_target`), the measurement stamp, the test pattern |
 | [`v4l2.rs`](../../server/src/v4l2.rs) | the encoder, ported from `phone/v4l2enc.py`: raw queue takes the GPU's dma-bufs, coded queue uses DMA-heap buffers; finds the encoder by its capabilities |
-| [`output.rs`](../../server/src/output.rs) | GStreamer (gstreamer-rs 0.25): `appsrc ! h264parse/h265parse ! mpegtsmux alignment=0 ! tcpserversink`, as in M1 |
+| [`output.rs`](../../server/src/output.rs) | GStreamer (gstreamer-rs 0.25): `appsrc ! h264parse/h265parse ! mpegtsmux alignment=0 ! tcpserversink`, as in M1. Stage 5 replaced `tcpserversink` with the server's own TCP output |
 | [`display.rs`](../../server/src/display.rs) | keeps the screen on (`com.canonical.Unity.Screen.keepDisplayOn`, GIO D-Bus) |
 | [`main.rs`](../../server/src/main.rs) | command line, threads, timestamps, statistics |
 

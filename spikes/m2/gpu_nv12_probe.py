@@ -6,7 +6,7 @@
 #   -> EGLImage -> texture -> shader (GL_EXT_YUV_target, rgb_2_yuv) -> NV12 Android buffer
 #   -> its dma-buf fd queued straight into the V4L2 encoder (/dev/video33)
 #
-# Runs on the phone as phablet, next to phone/v4l2enc.py; needs the libhybris static TLS tunable.
+# Runs on the phone as phablet, next to spikes/m1/v4l2enc.py (M1's encoder module); needs the libhybris static TLS tunable.
 #   python3 gpu_nv12_probe.py [--size W H] [--frames N] [--hal FORMAT] [--usage FLAGS]
 #                             [--dump-nv12 FILE] [--out FILE.h264]
 import argparse
@@ -16,7 +16,7 @@ import os
 import sys
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'phone'))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'm1'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import v4l2enc  # noqa: E402
 

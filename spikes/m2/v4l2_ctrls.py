@@ -35,14 +35,34 @@ for t, name in ((10, 'OUTPUT (raw)'), (9, 'CAPTURE (coded)')):
         fmts.append(b[44:48].decode(errors='replace'))
     print(f'{name}: {" ".join(fmts)}')
 
-cid = 0
-while True:
+def query(cid):
     b = bytearray(68)
-    struct.pack_into('<I', b, 0, cid | NEXT)
+    struct.pack_into('<I', b, 0, cid)
     try:
         fcntl.ioctl(fd, QUERYCTRL, b, True)
+        return b
     except OSError:
-        break
+        return None
+
+
+def ids():
+    # Enumerate; older msm_vidc (kernel 5.4) cannot, so then ask the codec and vendor ranges id by id.
+    cid, n = 0, 0
+    while True:
+        b = query(cid | NEXT)
+        if b is None:
+            break
+        cid = struct.unpack_from('<I', b, 0)[0]
+        n += 1
+        yield b
+    if n == 0:
+        for cid in list(range(0x00990900, 0x00990c00)) + list(range(0x00992000, 0x00992200)):
+            b = query(cid)
+            if b is not None and not struct.unpack_from('<I', b, 64)[0] & 1:   # not disabled
+                yield b
+
+
+for b in ids():
     cid, typ = struct.unpack_from('<II', b, 0)
     name = b[8:40].split(b'\0')[0].decode(errors='replace')
     mn, mx, step, default, flags = struct.unpack_from('<iiiiI', b, 40)
