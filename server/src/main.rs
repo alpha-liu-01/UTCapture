@@ -30,7 +30,7 @@ use gstreamer as gst;
 use gstreamer::glib;
 use gstreamer::prelude::*;
 
-use gpu::{Gpu, Matrix, Source};
+use gpu::{Gpu, Matrix, Mode, Source};
 use mir::Mir;
 use output::{Container, Output};
 use v4l2::{Codec, Encoder};
@@ -47,10 +47,20 @@ enum SourceArg {
     Test,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ConvertArg {
+    /// yuv if the phone can, else packed
+    Auto,
+    /// GL_EXT_YUV_target into Qualcomm NV12 buffers
+    Yuv,
+    /// portable: the shader packs NV12 bytes into RGBA buffers
+    Packed,
+}
+
 #[derive(Parser, Debug)]
 #[command(version, about = "UTCapture phone server: streams the screen of an Ubuntu Touch phone")]
 struct Args {
-    /// 'full', a width (keeps the aspect ratio) or WxH
+    /// 'full', the short edge in pixels (keeps the aspect ratio), or WxH as encoded
     #[arg(long, default_value = "1080")]
     size: String,
     #[arg(long, default_value_t = 60)]
@@ -95,11 +105,45 @@ struct Args {
     /// V4L2 encoder device (default: the first video device whose name says encoder)
     #[arg(long)]
     encoder: Option<String>,
+    /// where the encoder's coded buffers come from ('none': gralloc, through the compositor)
     #[arg(long, default_value = "/dev/dma_heap/system")]
     dma_heap: String,
     /// frames in flight between the GPU and the encoder
     #[arg(long, default_value_t = 4)]
     buffers: u32,
+    /// how the GPU writes the encoder's frames
+    #[arg(long, value_enum, default_value = "auto")]
+    convert: ConvertArg,
+    /// leave the encoder's low-latency mode off
+    #[arg(long)]
+    no_low_latency: bool,
+    /// print what this phone supports (for bug reports) and exit
+    #[arg(long)]
+    probe: bool,
+    /// turn the picture clockwise by this many degrees (0, 90, 180, 270), e.g. 90 or 270 for a phone
+    /// used in landscape
+    #[arg(long, default_value_t = 0, value_parser = parse_rotation)]
+    rotate: u32,
+    /// set an encoder control, ID=VALUE (ID in hex as 0x..., repeatable; spikes/m2/v4l2_ctrls.py lists them)
+    #[arg(long, value_parser = parse_ctrl)]
+    encoder_ctrl: Vec<(u32, i32)>,
+}
+
+fn parse_rotation(s: &str) -> Result<u32, String> {
+    match s.parse::<u32>() {
+        Ok(r @ (0 | 90 | 180 | 270)) => Ok(r),
+        _ => Err("one of 0, 90, 180, 270".into()),
+    }
+}
+
+fn parse_ctrl(s: &str) -> Result<(u32, i32), String> {
+    let (id, v) = s.split_once('=').ok_or("expected ID=VALUE")?;
+    let id = match id.strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16),
+        None => id.parse(),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok((id, v.parse().map_err(|e: std::num::ParseIntError| e.to_string())?))
 }
 
 #[derive(Default)]
@@ -117,6 +161,9 @@ struct Timing {
     convert: Vec<f64>,
     encode: Vec<f64>,
     queued: Vec<(u64, Instant)>,
+    /// pushed to the stream -> first bytes at the TCP sink
+    sent: Vec<f64>,
+    pushed: std::collections::VecDeque<Instant>,
 }
 
 /// Set by a signal or by the PC going away; the main loop checks it.
@@ -176,27 +223,36 @@ fn ensure_static_tls() {
     log!("cannot restart with {STATIC_TLS_VALUE}: {err}");
 }
 
-fn parse_size(spec: &str, sw: u32, sh: u32) -> Result<(u32, u32)> {
-    let (w, h) = if spec == "full" {
+/// The capture size (in the panel's orientation, even) and the encoded size (turned by `rotate`).
+/// `spec`: 'full', the short edge (keeps the aspect ratio) or WxH as encoded.
+fn parse_size(spec: &str, sw: u32, sh: u32, rotate: u32) -> Result<((u32, u32), (u32, u32))> {
+    let turned = rotate % 180 == 90;
+    let (cw, ch) = if spec == "full" {
         (sw, sh)
     } else if let Some((w, h)) = spec.split_once('x') {
-        (w.parse()?, h.parse()?)
+        let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
+        if turned { (h, w) } else { (w, h) }
     } else {
-        let w: u32 = spec.parse().with_context(|| format!("bad --size {spec}"))?;
-        (w, (sh as f64 * w as f64 / sw as f64).round() as u32)
+        let n: u32 = spec.parse().with_context(|| format!("bad --size {spec}"))?;
+        if sw <= sh {
+            (n, (sh as f64 * n as f64 / sw as f64).round() as u32)
+        } else {
+            ((sw as f64 * n as f64 / sh as f64).round() as u32, n)
+        }
     };
-    if w < 64 || h < 64 {
+    if cw < 64 || ch < 64 {
         bail!("--size {spec} is too small");
     }
-    Ok((w - w % 2, h - h % 2))
+    let c = (cw - cw % 2, ch - ch % 2);
+    Ok((c, if turned { (c.1, c.0) } else { c }))
 }
 
 /// The first V4L2 encoder that offers the codec.
 fn find_encoder(codec: Codec) -> Result<String> {
     let all = v4l2::find_encoders();
     all.iter()
-        .find(|e| e.2.contains(&codec))
-        .map(|e| e.0.clone())
+        .find(|e| e.codecs.contains(&codec))
+        .map(|e| e.path.clone())
         .with_context(|| format!("no V4L2 {codec:?} encoder found (encoders: {all:?}); give one with --encoder"))
 }
 
@@ -289,6 +345,9 @@ fn drain_loop(sh: &Shared, out: &Output) -> Result<()> {
                     if !c.data.is_empty() {
                         sh.stats.encoded.fetch_add(1, Relaxed);
                         sh.stats.bytes.fetch_add(c.data.len() as u64, Relaxed);
+                        if sh.args.timing {
+                            sh.timing.lock().unwrap().pushed.push_back(Instant::now());
+                        }
                         out.push(c.data, c.ts_us * 1000, frame_ns, c.key);
                     }
                     if c.last {
@@ -340,11 +399,13 @@ fn report_loop(sh: &Shared) {
         if sh.args.timing {
             let mut tm = sh.timing.lock().unwrap();
             log!(
-                "median ms: capture {:.2}, convert {:.2}, queued->coded {:.2}",
+                "median ms: capture {:.2}, convert {:.2}, queued->coded {:.2}, pushed->tcp {:.2}",
                 median(&mut tm.capture),
                 median(&mut tm.convert),
-                median(&mut tm.encode)
+                median(&mut tm.encode),
+                median(&mut tm.sent)
             );
+            tm.sent.clear();
             tm.capture.clear();
             tm.convert.clear();
             tm.encode.clear();
@@ -354,6 +415,161 @@ fn report_loop(sh: &Shared) {
         last = cur;
         t0 = now;
     }
+}
+
+/// Opens the encoder. Its coded buffers come from the DMA heap, or, where there is none (older
+/// kernels with ION) or `--dma-heap none`, from gralloc through the compositor (BLOB buffers).
+fn open_encoder(args: &Args, mir: &mut Mir, device: &str, w: u32, h: u32, buffers: u32) -> Result<Encoder> {
+    let heap = if args.dma_heap == "none" {
+        log!("coded buffers from gralloc (--dma-heap none)");
+        None
+    } else {
+        match std::fs::File::open(&args.dma_heap) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                log!("no DMA heap {} ({e}); coded buffers from gralloc", args.dma_heap);
+                None
+            }
+        }
+    };
+    let mut alloc = |size: usize| -> Result<std::os::fd::OwnedFd> {
+        use std::os::fd::AsRawFd;
+        match &heap {
+            Some(f) => v4l2::heap_alloc(f.as_raw_fd(), size),
+            None => {
+                let b = mir.alloc_android_buffer(
+                    size as u32,
+                    1,
+                    mir::HAL_BLOB,
+                    mir::GRALLOC_USAGE_SW_READ_OFTEN | mir::GRALLOC_USAGE_HW_VIDEO_ENCODER,
+                )?;
+                if b.size < size as u64 {
+                    bail!("gralloc gave a {}-byte buffer for {size} bytes", b.size);
+                }
+                // SAFETY: the buffer's fd stays open while Mir holds the buffer; we keep a duplicate.
+                let fd = unsafe { libc::fcntl(b.fd, libc::F_DUPFD_CLOEXEC, 3) };
+                if fd < 0 {
+                    bail!("cannot duplicate a buffer's fd: {}", std::io::Error::last_os_error());
+                }
+                // SAFETY: a new fd we own.
+                Ok(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) })
+            }
+        }
+    };
+    Encoder::open(
+        device,
+        &v4l2::Config {
+            width: w,
+            height: h,
+            fps: args.fps,
+            bitrate: (args.bitrate * 1e6) as u32,
+            codec: args.codec,
+            gop_frames: (args.fps as f64 * args.gop).round() as u32,
+            bt709: args.matrix == Matrix::Bt709,
+            raw_buffers: buffers,
+            coded_buffers: 8,
+            low_latency: !args.no_low_latency,
+            extra_controls: args.encoder_ctrl.clone(),
+        },
+        &mut alloc,
+    )
+}
+
+fn mode_name(m: Mode) -> &'static str {
+    match m {
+        Mode::Yuv => "yuv (GL_EXT_YUV_target into NV12 buffers)",
+        Mode::Packed { .. } => "packed (NV12 bytes in RGBA buffers)",
+    }
+}
+
+/// Allocates `n` raw buffers the GPU draws into and the encoder reads, in the encoder's layout, and
+/// builds the matching shader. `yuv` when it works (and is allowed), else `packed`.
+#[derive(Clone, Copy)]
+struct Picture {
+    source: Source,
+    matrix: Matrix,
+    rotate: u32,
+    captured: (u32, u32),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_conversion(
+    mir: &mut Mir,
+    gpu: &mut Gpu,
+    enc: &Encoder,
+    n: u32,
+    w: u32,
+    h: u32,
+    want: ConvertArg,
+    pic: Picture,
+) -> Result<(Vec<mir::Buffer>, Mode)> {
+    if want != ConvertArg::Packed {
+        let mut bufs = Vec::new();
+        let r = (|| -> Result<()> {
+            gpu.build(Mode::Yuv, pic.source, pic.matrix, pic.rotate, pic.captured)?;
+            for _ in 0..n {
+                let b = mir.alloc_android_buffer(
+                    w,
+                    h,
+                    mir::HAL_NV12_VENUS,
+                    mir::GRALLOC_USAGE_HW_RENDER | mir::GRALLOC_USAGE_HW_VIDEO_ENCODER,
+                )?;
+                let fits = b.stride == enc.stride && b.size >= enc.raw_size as u64;
+                let (stride, size) = (b.stride, b.size);
+                bufs.push(b);
+                if !fits {
+                    bail!(
+                        "Qualcomm NV12 buffers do not fit the encoder (stride {stride} for {}, {size} bytes for {})",
+                        enc.stride,
+                        enc.raw_size
+                    );
+                }
+                gpu.add_target(bufs.last().unwrap().anwb, w, h)?;
+            }
+            Ok(())
+        })();
+        match r {
+            Ok(()) => return Ok((bufs, Mode::Yuv)),
+            Err(e) => {
+                gpu.clear_targets();
+                for b in bufs {
+                    mir.release(b);
+                }
+                if want == ConvertArg::Yuv {
+                    return Err(e);
+                }
+                log!("conversion: no yuv path ({e:#}); using the portable one");
+            }
+        }
+    }
+    // Packed: RGBA buffers holding the encoder's bytes. Gralloc may pad their lines; allocate one to
+    // learn its stride, then make the buffers exactly that wide.
+    if !enc.stride.is_multiple_of(4) || !enc.uv_offset.is_multiple_of(enc.stride) {
+        bail!("the encoder's layout (stride {}, chroma at {}) does not suit the portable conversion", enc.stride, enc.uv_offset);
+    }
+    let usage = mir::GRALLOC_USAGE_HW_RENDER | mir::GRALLOC_USAGE_HW_TEXTURE;
+    let first = mir.alloc_android_buffer(enc.stride / 4, enc.raw_size.div_ceil(enc.stride), mir::HAL_RGBA_8888, usage)?;
+    let pw = first.stride;
+    mir.release(first);
+    let line = pw * 4;
+    let rows = enc.raw_size.div_ceil(line);
+    let mode = Mode::Packed { stride: enc.stride, uv_row: enc.uv_offset / enc.stride, line };
+    gpu.build(mode, pic.source, pic.matrix, pic.rotate, pic.captured)?;
+    let mut bufs = Vec::new();
+    for _ in 0..n {
+        let b = mir.alloc_android_buffer(pw, rows, mir::HAL_RGBA_8888, usage)?;
+        if b.stride != pw || b.size < enc.raw_size as u64 {
+            bail!(
+                "gralloc lays out a {pw}x{rows} RGBA buffer with lines of {} pixels ({} bytes in all); {} bytes needed",
+                b.stride,
+                b.size,
+                enc.raw_size
+            );
+        }
+        gpu.add_target(b.anwb, pw, rows)?;
+        bufs.push(b);
+    }
+    Ok((bufs, mode))
 }
 
 fn stop_signals() -> libc::sigset_t {
@@ -377,81 +593,50 @@ fn run() -> Result<()> {
     start_watchers(args.exit_on_stdin_eof)?;
     gst::init()?;
 
+    if args.probe {
+        return probe(&args);
+    }
+
     let mut mir = Mir::connect(&args.mir_socket)?;
     let screen = mir.output()?;
-    let (w, h) = parse_size(&args.size, screen.width, screen.height)?;
+    let ((cw, ch), (w, h)) = parse_size(&args.size, screen.width, screen.height, args.rotate)?;
     let device = match &args.encoder {
         Some(d) => d.clone(),
         None => find_encoder(args.codec)?,
     };
     log!(
-        "UTCapture server {VERSION}; screen {}x{} at {:.0} Hz; capturing {w}x{h} at {} fps; encoder {device}",
+        "UTCapture server {VERSION}; screen {}x{} at {:.0} Hz; capturing {cw}x{ch}, turned {} degrees, {w}x{h} at {} fps; encoder {device}",
         screen.width,
         screen.height,
         screen.refresh,
+        args.rotate,
         args.fps
     );
-
-    let enc = Encoder::open(
-        &device,
-        &args.dma_heap,
-        &v4l2::Config {
-            width: w,
-            height: h,
-            fps: args.fps,
-            bitrate: (args.bitrate * 1e6) as u32,
-            codec: args.codec,
-            gop_frames: (args.fps as f64 * args.gop).round() as u32,
-            bt709: args.matrix == Matrix::Bt709,
-            raw_buffers: args.buffers,
-            coded_buffers: 8,
-        },
-    )?;
-
-    // The encoder's NV12 buffers: drawn by the GPU, read by the encoder.
-    let n = args.buffers.min(enc.raw_slots).max(2);
-    let mut targets = Vec::new();
-    for _ in 0..n {
-        let b = mir.alloc_android_buffer(
-            w,
-            h,
-            mir::HAL_NV12_VENUS,
-            mir::GRALLOC_USAGE_HW_RENDER | mir::GRALLOC_USAGE_HW_VIDEO_ENCODER,
-        )?;
-        if b.stride != enc.stride || b.size < enc.raw_size as u64 {
-            bail!(
-                "the NV12 buffers do not fit the encoder (stride {} for {}, {} bytes for {})",
-                b.stride,
-                enc.stride,
-                b.size,
-                enc.raw_size
-            );
-        }
-        targets.push(b);
-    }
+    let enc = open_encoder(&args, &mut mir, &device, w, h, args.buffers)?;
 
     let source_kind = if args.source == SourceArg::Test { Source::TestPattern } else { Source::Screen };
+    let mut gpu = Gpu::new(w, h)?;
+    let n = args.buffers.min(enc.raw_slots).max(2);
+    let pic = Picture { source: source_kind, matrix: args.matrix, rotate: args.rotate, captured: (cw, ch) };
+    let (targets, mode) = setup_conversion(&mut mir, &mut gpu, &enc, n, w, h, args.convert, pic)?;
     let source = if source_kind == Source::Screen {
-        mir.start_screencast(&screen, w, h)?;
-        Some(mir.alloc_capture_buffer(w, h)?)
+        mir.start_screencast(&screen, cw, ch)?;
+        let b = mir.alloc_capture_buffer(cw, ch)?;
+        gpu.set_source(b.anwb)?;
+        Some(b)
     } else {
         None
     };
-    let mut gpu = Gpu::new(w, h, source_kind, args.matrix)?;
-    if let Some(s) = &source {
-        gpu.set_source(s.anwb)?;
-    }
-    for t in &targets {
-        gpu.add_target(t.anwb)?;
-    }
     log!(
-        "GPU {}: {} NV12 buffers of {} bytes (stride {}, chroma at {}), {:?}; screen orientation {}",
-        gpu.renderer,
+        "GPU {}: {} raw buffers of {} bytes (stride {}, chroma at {}), conversion {}, {:?}; encoder low latency: {}; screen orientation {}",
+        gpu.info.renderer,
         targets.len(),
         enc.raw_size,
         enc.stride,
         enc.uv_offset,
+        mode_name(mode),
         args.matrix,
+        enc.low_latency.as_deref().unwrap_or("no"),
         screen.orientation
     );
     gpu.release_current();
@@ -482,6 +667,20 @@ fn run() -> Result<()> {
         });
     }
 
+    if sh.args.timing {
+        // The first buffer reaching the TCP sink after frames were pushed: how long the parser and
+        // the muxer held them.
+        let s = sh.clone();
+        let pad = out.sink.static_pad("sink").context("no sink pad")?;
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            let mut tm = s.timing.lock().unwrap();
+            let now = Instant::now();
+            while let Some(t) = tm.pushed.pop_front() {
+                tm.sent.push((now - t).as_secs_f64() * 1e3);
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
     let main_loop = glib::MainLoop::new(None, false);
     let bus = out.pipeline.bus().context("no bus")?;
     let ml = main_loop.clone();
@@ -566,6 +765,129 @@ fn run() -> Result<()> {
         drop(c.gpu);
         drop(c.mir);
     }
+    Ok(())
+}
+
+/// --probe: what this phone offers, step by step, for bug reports. Each step reports its own error and
+/// the next one still runs.
+fn probe(args: &Args) -> Result<()> {
+    let mut uname: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: valid struct.
+    unsafe { libc::uname(&mut uname) };
+    let f = |b: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(b.as_ptr()) }.to_string_lossy().into_owned();
+    let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let osname = os.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("?").trim_matches('"').to_string();
+    let model = std::fs::read_to_string("/proc/device-tree/model").unwrap_or_default();
+    println!("utcapture-server {VERSION} --probe");
+    println!("system: {osname}; kernel {} {}; {}", f(&uname.release), f(&uname.machine), model.trim_end_matches('\0'));
+    println!("GLIBC_TUNABLES: {}", std::env::var("GLIBC_TUNABLES").unwrap_or_default());
+
+    let mut mir = match Mir::connect(&args.mir_socket) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            println!("mir: {e:#}");
+            None
+        }
+    };
+    let mut screen = None;
+    if let Some(m) = &mir {
+        match m.output() {
+            Ok(o) => {
+                println!(
+                    "mir: {} connected; screen {}x{} at {},{} {:.1} Hz, orientation {}",
+                    args.mir_socket, o.width, o.height, o.x, o.y, o.refresh, o.orientation
+                );
+                screen = Some(o);
+            }
+            Err(e) => println!("mir: {e:#}"),
+        }
+    }
+    let (sw, sh) = screen.map(|o| (o.width, o.height)).unwrap_or((1080, 2400));
+    let ((cw, ch), (w, h)) = parse_size(&args.size, sw, sh, args.rotate)?;
+
+    let heaps: Vec<String> = std::fs::read_dir("/dev/dma_heap")
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    println!("dma heaps: {}", if heaps.is_empty() { "none".to_string() } else { heaps.join(" ") });
+
+    let encoders = v4l2::find_encoders();
+    if encoders.is_empty() {
+        println!("encoders: none found");
+    }
+    for e in &encoders {
+        println!("encoder: {} {}: {:?}, raw {}", e.path, e.driver, e.codecs, e.raw_formats.join(" "));
+    }
+    let device = args.encoder.clone().or_else(|| encoders.iter().find(|e| e.codecs.contains(&args.codec)).map(|e| e.path.clone()));
+    let enc = device.as_deref().zip(mir.as_mut()).and_then(|(d, m)| match open_encoder(args, m, d, w, h, 2) {
+        Ok(e) => {
+            println!(
+                "encoder {d} at {w}x{h} {:?}: opens; raw stride {}, chroma at {}, {} bytes, {} raw slots; low latency: {}",
+                args.codec,
+                e.stride,
+                e.uv_offset,
+                e.raw_size,
+                e.raw_slots,
+                e.low_latency.as_deref().unwrap_or("no")
+            );
+            Some(e)
+        }
+        Err(err) => {
+            println!("encoder {d} at {w}x{h}: {err:#}");
+            None
+        }
+    });
+
+    let mut gpu = match Gpu::new(w, h) {
+        Ok(g) => {
+            let i = &g.info;
+            println!("egl: {}", i.egl);
+            println!("gl: {}; {}", i.renderer, i.version);
+            for e in ["EGL_EXT_image_dma_buf_import", "EGL_ANDROID_native_fence_sync", "EGL_ANDROID_get_native_client_buffer"] {
+                println!("  {e}: {}", if i.egl_extensions.iter().any(|x| x == e) { "yes" } else { "no" });
+            }
+            for e in ["GL_EXT_YUV_target", "GL_OES_EGL_image_external_essl3"] {
+                println!("  {e}: {}", if i.gl_extensions.iter().any(|x| x == e) { "yes" } else { "no" });
+            }
+            Some(g)
+        }
+        Err(e) => {
+            println!("gpu: {e:#}");
+            None
+        }
+    };
+
+    if let (Some(m), Some(g), Some(e)) = (mir.as_mut(), gpu.as_mut(), enc.as_ref()) {
+        for want in [ConvertArg::Yuv, ConvertArg::Packed] {
+            let pic = Picture { source: Source::TestPattern, matrix: args.matrix, rotate: args.rotate, captured: (cw, ch) };
+            match setup_conversion(m, g, e, 1, w, h, want, pic) {
+                Ok((bufs, mode)) => {
+                    println!("conversion {:?}: works ({})", want, mode_name(mode));
+                    g.clear_targets();
+                    for b in bufs {
+                        m.release(b);
+                    }
+                }
+                Err(err) => println!("conversion {want:?}: {err:#}"),
+            }
+        }
+    }
+    if let (Some(m), Some(o)) = (mir.as_mut(), screen) {
+        let r = m.start_screencast(&o, cw, ch).and_then(|()| {
+            let b = m.alloc_capture_buffer(cw, ch)?;
+            let t = Instant::now();
+            for _ in 0..10 {
+                m.capture(&b)?;
+            }
+            Ok(t.elapsed().as_secs_f64() * 100.0)
+        });
+        match r {
+            Ok(ms) => println!("capture {cw}x{ch}: works, {ms:.1} ms a frame"),
+            Err(e) => println!("capture {cw}x{ch}: {e:#}"),
+        }
+    }
+    drop(gpu);
+    drop(enc);
+    drop(mir);
     Ok(())
 }
 

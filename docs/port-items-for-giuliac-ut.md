@@ -16,6 +16,7 @@ The items are numbered C1, C2, ... so they do not clash with UTDeck's P items.
 | C2 `adb shell 'command'` gets no static TLS setting | **fixed in giuliac-ut** (`patches/environment/0001`) | any libhybris program run with `adb shell 'command'` (tests, scripts); UTCapture works around it |
 | C3 Lomiri's own socket gives black captures | for reference, no change asked | explains why captures must use `/run/mir_socket` |
 | C4 Mir's Android client loses the format of a YUV buffer | for reference, found in M2; UTCapture works around it | any client that allocates a YUV buffer through Mir and imports it into EGL |
+| C5 nothing outside Lomiri can read the shell's orientation | open, small; a request | UTCapture turning its picture by itself when an app is in landscape (today: `--rotate`) |
 
 ## Outcome (2026-12-04)
 
@@ -242,6 +243,25 @@ with `EGL_BAD_PARAMETER`. (`mir-android2-platform`, `src/platforms/android/clien
 UTCapture writes the format into the `ANativeWindowBuffer` itself (after checking the struct's width
 and height), so no change is needed for it. A fix would keep the HAL format in `mcla::Buffer` for
 buffers allocated through the extension. Small; only worth doing alongside other work there.
+
+## C5. Nothing outside Lomiri can read the shell's orientation
+
+Found in UTCapture's M2 (`docs/m2/03-device-support.md`). The system compositor's output is always
+portrait (Mir reports orientation 0) and Lomiri turns its own picture, so a capture of an app in
+landscape arrives sideways. UTCapture can turn it on the GPU (`--rotate 90` / `270`), but has to be
+told by the user, because it cannot find out:
+
+- Lomiri's D-Bus objects (`com.lomiri.Shell` and below) have no orientation.
+- The accelerometer is not the answer: it ignores the rotation lock and apps that fix their
+  orientation.
+- giuliac-ut's `qtmir-0004` already brings the shell's angle (Shell.qml's orientation) into qtmir
+  (`shellOrientationAngle` on the Mir object) and on to Xwayland, but not further.
+
+Asked: publish the angle where a phablet process can read it and be told of changes, for example a
+read-only `Orientation` property (0, 90, 180, 270, clockwise from the panel) with
+`PropertiesChanged` on `com.lomiri.Shell` on the session bus, set wherever `qtmir-0004` gets it. Then
+UTCapture follows it (turning the picture, and restarting the encoder at the new size when it
+changes between portrait and landscape). Upstream it would belong in Lomiri.
 
 ## For reference: the hardware video encoder
 

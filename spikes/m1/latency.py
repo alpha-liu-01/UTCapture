@@ -74,7 +74,7 @@ def main():
         stdout=subprocess.PIPE)
     frame_bytes = w * BLOCK
     lat, gaps, bad, last_n, received = [], 0, 0, None, 0
-    arrivals = []
+    arrivals, captures = [], []
     end = time.monotonic() + a.seconds
     try:
         while time.monotonic() < end:
@@ -93,6 +93,7 @@ def main():
                 continue
             lat.append(d)
             arrivals.append(pc_ms)
+            captures.append(full)
             if last_n is not None:
                 step = (n - last_n) & 0xffff
                 if step > 1:
@@ -112,6 +113,11 @@ def main():
     if span:
         print(f'rate: {(len(arrivals) - 1) / span:.1f} fps over {span:.1f} s; '
               f'interval between frames: median {statistics.median(iv):.1f} ms, max {max(iv):.1f} ms')
+        # How regularly the phone captured (its stamps have millisecond resolution).
+        civ = sorted(b - c for b, c in zip(captures[1:], captures))
+        cq = lambda p: civ[min(len(civ) - 1, int(p * len(civ)))]
+        print(f'capture intervals on the phone: p1 {cq(0.01):.0f}, p5 {cq(0.05):.0f}, median {cq(0.5):.0f}, '
+              f'p95 {cq(0.95):.0f}, p99 {cq(0.99):.0f}, max {civ[-1]:.0f} ms')
     print(f'delay (capture to decoded on PC): min {lat[0]:.1f}, median {q(0.5):.1f}, '
           f'p95 {q(0.95):.1f}, max {lat[-1]:.1f} ms')
     print(f'(the first 1 s included: {sum(1 for x in lat if x > 200)} frames over 200 ms)')

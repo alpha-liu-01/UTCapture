@@ -85,9 +85,15 @@ struct AndroidEglV1 {
 const MIR_PIXEL_FORMAT_ABGR_8888: c_int = 1; // R, G, B, A bytes in memory
 const MIR_OUTPUT_CONNECTED: c_int = 1;
 
+/// Android's HAL_PIXEL_FORMAT_RGBA_8888.
+pub const HAL_RGBA_8888: u32 = 1;
 /// Qualcomm's HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS: NV12 in the layout the Venus/Iris video
 /// hardware uses (luma stride aligned to 128, chroma after the luma plane padded to 32 lines).
 pub const HAL_NV12_VENUS: u32 = 0x7FA3_0C04;
+/// Android's HAL_PIXEL_FORMAT_BLOB: plain bytes (width = size, height = 1).
+pub const HAL_BLOB: u32 = 0x21;
+pub const GRALLOC_USAGE_SW_READ_OFTEN: u32 = 0x3;
+pub const GRALLOC_USAGE_HW_TEXTURE: u32 = 0x100;
 pub const GRALLOC_USAGE_HW_RENDER: u32 = 0x200;
 pub const GRALLOC_USAGE_HW_VIDEO_ENCODER: u32 = 0x1_0000;
 
@@ -221,6 +227,15 @@ impl Mir {
             self.screencast = sc;
         }
         Ok(())
+    }
+
+    /// Gives a buffer back to the compositor (its EGLImage must be gone).
+    pub fn release(&mut self, buf: Buffer) {
+        if let Some(i) = self.buffers.iter().position(|&b| b == buf.ptr) {
+            self.buffers.swap_remove(i);
+            // SAFETY: a buffer of this connection, released once.
+            unsafe { (self.lib.mir_buffer_release)(buf.ptr) };
+        }
     }
 
     /// Has the compositor draw the screen into `buf` now; returns when it is done.

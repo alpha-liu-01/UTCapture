@@ -7,16 +7,21 @@ Ace 5 and at least one other device with a different encoder path.
 Device: OnePlus Ace 5, Ubuntu Touch 24.04, the giuliac-ut image of 2026-12-04, in which the compositor
 leak (M1 stage 3) is fixed. Started 2026-12-04.
 
-**Status: in progress.** The server works on the Ace 5 and `pc/utcapture` uses it:
+**Status: in progress; on the Ace 5 everything is done, Stone (the second device) is next.** The
+server works on the Ace 5 and `pc/utcapture` uses it:
 - No pixel passes through the CPU.
 - 60 fps with no lost frames.
 - The capture chain takes 30% of one core (M1 took 172%).
 - The stream carries its colour description.
+- The delay to a decoded picture on the PC is typically about 52 ms (M1: 82 ms).
+- Portable fallbacks are in place for phones without this one's GPU and kernel features.
 
 | Stage | Document | Result |
 | --- | --- | --- |
 | 1 | [A picture path the CPU never touches](01-gpu-path.md) | Mir captures into our buffer, our EGL context imports it, a `GL_EXT_YUV_target` shader writes NV12 into gralloc buffers laid out like the encoder's, and their dma-bufs go to the encoder. Spike: 15% of one core in Python |
 | 2 | [utcapture-server](02-server.md) | Rust, cross-built in Docker, Mir/EGL/GLES through `dlopen`. Phone side about 13 ms (capture 4.3, convert 1.7, encode 7.0); delay to the PC median 72.8 ms, p95 78.7 ms |
+| 3 | [Other phones, rotation, a probe, a faster encoder](03-device-support.md) | A portable conversion (NV12 bytes packed into RGBA buffers) as fallback; coded buffers from gralloc where there is no DMA heap; the encoder's low-latency mode (7.0 to 5.1 ms); `--probe`; `--rotate`. Typical delay to the PC now about 52 ms |
+| 4 | [A 10-minute run, the compositor's memory, frame pacing](04-long-run-and-pacing.md) | 36,000 frames, none lost, memory flat; capturing into our buffers leaks nothing; captures are regular, and follow the compositor's response time under load |
 
 ## What changed since the roadmap was written
 
@@ -30,21 +35,8 @@ leak (M1 stage 3) is fixed. Started 2026-12-04.
 
 ## Still to do in M2
 
-- **Second device:** the roadmap asks for one with a different encoder path. Several parts of the path
-  are specific to this phone:
-  - `GL_EXT_YUV_target`;
-  - Qualcomm's Venus NV12 HAL format;
-  - the encoder at a V4L2 device.
-
-  Next steps: a portable conversion (a shader that packs NV12 bytes into an RGBA buffer), encoder
-  fallbacks, and a test on another phone.
-- **`--probe`:** print what the device supports (Mir, EGL/GL extensions, encoders and their formats),
-  for bug reports.
-- **Rotation:** the system compositor's output stays portrait (orientation 0) and Lomiri rotates its own
-  picture, so a landscape app arrives sideways. Either follow the orientation (from Lomiri or the
-  sensors) and rotate in the shader, or let the PC rotate.
-- **Encoder delay:** 7 ms from queued to coded. Try the driver's low-latency settings.
-- **Frame pacing:** captures run on our own 60 Hz timer, not on the screen's refresh. Check whether
-  that shows as judder when content moves at 60 fps on a 120 Hz screen.
-- **Long run:** 10 minutes or more, watching the server's and the compositor's memory.
+- **Second device: Stone** (SM4375, a low-end Qualcomm chip). Still Qualcomm, but probably an older
+  encoder and GPU generation and an older kernel; the portable conversion and the gralloc coded
+  buffers are there for what it lacks.
 - **Remove M1's Python server** (`phone/`, `--server python`) once M2 is done.
+- **Later, with the port:** follow the shell's orientation by itself (C5).

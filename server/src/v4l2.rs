@@ -75,9 +75,60 @@ const VIDIOC_QUERYCAP: u64 = ioc(2, b'V', 0, 104);
 const VIDIOC_ENUM_FMT: u64 = iowr(b'V', 2, 64);
 const CAP_VIDEO_M2M_MPLANE: u32 = 0x0000_4000;
 
+const VIDIOC_QUERYCTRL: u64 = iowr(b'V', 36, 68);
+const CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
+const CTRL_TYPE_CLASS: u32 = 6;
+
+#[derive(Debug)]
+pub struct EncoderInfo {
+    pub path: String,
+    /// The driver and card names (VIDIOC_QUERYCAP).
+    pub driver: String,
+    pub codecs: Vec<Codec>,
+    /// The raw formats it takes (fourccs).
+    pub raw_formats: Vec<String>,
+}
+
+fn formats(fd: RawFd, buftype: u32) -> Vec<u32> {
+    let mut v = Vec::new();
+    for i in 0..64 {
+        let mut d = [0u8; 64];
+        put32(&mut d, 0, i);
+        put32(&mut d, 4, buftype);
+        if ioctl(fd, VIDIOC_ENUM_FMT, d.as_mut_ptr()).is_err() {
+            break;
+        }
+        v.push(get32(&d, 44));
+    }
+    v
+}
+
+fn fourcc_str(f: u32) -> String {
+    String::from_utf8_lossy(&f.to_le_bytes()).into_owned()
+}
+
+/// The controls of a device: (id, name, maximum).
+fn controls(fd: RawFd) -> Vec<(u32, String, i32)> {
+    let mut v = Vec::new();
+    let mut id = 0;
+    loop {
+        let mut q = [0u8; 68];
+        put32(&mut q, 0, id | CTRL_FLAG_NEXT_CTRL);
+        if ioctl(fd, VIDIOC_QUERYCTRL, q.as_mut_ptr()).is_err() {
+            break;
+        }
+        id = get32(&q, 0);
+        if get32(&q, 4) != CTRL_TYPE_CLASS {
+            let name = String::from_utf8_lossy(&q[8..40]).trim_end_matches('\0').to_string();
+            v.push((id, name, get32(&q, 44) as i32));
+        }
+    }
+    v
+}
+
 /// The encoders among /dev/video*: memory-to-memory devices whose coded (CAPTURE) queue offers
-/// H.264 or HEVC. Returns (device, driver name, codecs).
-pub fn find_encoders() -> Vec<(String, String, Vec<Codec>)> {
+/// H.264 or HEVC.
+pub fn find_encoders() -> Vec<EncoderInfo> {
     let mut found = Vec::new();
     let Ok(dir) = std::fs::read_dir("/dev") else { return found };
     let mut devs: Vec<String> = dir
@@ -101,23 +152,13 @@ pub fn find_encoders() -> Vec<(String, String, Vec<Codec>)> {
         if ioctl(fd, VIDIOC_QUERYCAP, cap.as_mut_ptr()).is_err() || get32(&cap, 88) & CAP_VIDEO_M2M_MPLANE == 0 {
             continue;
         }
-        let driver = String::from_utf8_lossy(&cap[..16]).trim_end_matches('\0').to_string();
-        let mut codecs = Vec::new();
-        for i in 0..64 {
-            let mut d = [0u8; 64];
-            put32(&mut d, 0, i);
-            put32(&mut d, 4, CAPTURE_MPLANE);
-            if ioctl(fd, VIDIOC_ENUM_FMT, d.as_mut_ptr()).is_err() {
-                break;
-            }
-            for c in [Codec::H264, Codec::Hevc] {
-                if get32(&d, 44) == c.fourcc() && !codecs.contains(&c) {
-                    codecs.push(c);
-                }
-            }
-        }
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches('\0').to_string();
+        let driver = format!("{} ({})", text(&cap[..16]), text(&cap[16..48]));
+        let coded = formats(fd, CAPTURE_MPLANE);
+        let codecs: Vec<Codec> = [Codec::H264, Codec::Hevc].into_iter().filter(|c| coded.contains(&c.fourcc())).collect();
         if !codecs.is_empty() {
-            found.push((path, driver, codecs));
+            let raw_formats = formats(fd, OUTPUT_MPLANE).into_iter().map(fourcc_str).collect();
+            found.push(EncoderInfo { path, driver, codecs, raw_formats });
         }
     }
     found
@@ -148,6 +189,10 @@ pub struct Config {
     pub bt709: bool,
     pub raw_buffers: u32,
     pub coded_buffers: u32,
+    /// Switch on the driver's low-latency mode if it has one (found by name; vendor control).
+    pub low_latency: bool,
+    /// Driver controls set after ours (id, value).
+    pub extra_controls: Vec<(u32, i32)>,
 }
 
 fn put32(b: &mut [u8], off: usize, v: u32) {
@@ -175,6 +220,19 @@ struct CodedBuf {
     size: usize,
 }
 
+/// A dma-buf from a DMA heap (`/dev/dma_heap/system` on recent kernels).
+pub fn heap_alloc(heap: RawFd, size: usize) -> Result<OwnedFd> {
+    let mut a = [0u8; 24];
+    put64(&mut a, 0, size as u64);
+    put32(&mut a, 12, (libc::O_RDWR | libc::O_CLOEXEC) as u32);
+    ioctl(heap, DMA_HEAP_IOCTL_ALLOC, a.as_mut_ptr()).context("cannot allocate from the DMA heap")?;
+    // SAFETY: the ioctl returned a new fd we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(get32(&a, 8) as RawFd) })
+}
+
+/// A dequeued buffer: (index, bytesused, data_offset, flags, ts_us).
+type Dequeued = (u32, u32, u32, u32, u64);
+
 pub struct Coded {
     pub data: Vec<u8>,
     pub ts_us: u64,
@@ -192,6 +250,8 @@ pub struct Encoder {
     pub raw_size: u32,
     /// Raw buffer slots the driver set up (at least the number asked for).
     pub raw_slots: u32,
+    /// The name of the low-latency control, if one was switched on.
+    pub low_latency: Option<String>,
     coded: Vec<CodedBuf>,
 }
 
@@ -200,7 +260,9 @@ unsafe impl Send for Encoder {}
 unsafe impl Sync for Encoder {}
 
 impl Encoder {
-    pub fn open(device: &str, heap: &str, c: &Config) -> Result<Encoder> {
+    /// `alloc` gives a dma-buf of at least the size asked for, for the coded frames (see
+    /// [`heap_alloc`]); the encoder writes into it and we map it for reading.
+    pub fn open(device: &str, c: &Config, alloc: &mut dyn FnMut(usize) -> Result<OwnedFd>) -> Result<Encoder> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -249,7 +311,7 @@ impl Encoder {
         put32(&mut p, 16, c.fps);
         ioctl(v, VIDIOC_S_PARM, p.as_mut_ptr()).context("encoder: frame rate")?;
 
-        let mut enc = Encoder { fd, stride, uv_offset, raw_size, raw_slots: 0, coded: Vec::new() };
+        let mut enc = Encoder { fd, stride, uv_offset, raw_size, raw_slots: 0, low_latency: None, coded: Vec::new() };
         enc.ctrl(CID_BITRATE_MODE, 0);
         enc.ctrl(CID_BITRATE, c.bitrate as i32);
         enc.ctrl(CID_GOP_SIZE, c.gop_frames.max(1) as i32);
@@ -257,16 +319,38 @@ impl Encoder {
         if c.codec == Codec::H264 {
             enc.ctrl(CID_H264_PROFILE, 4);
         }
+        if c.low_latency {
+            // msm_vidc calls it LOWLATENCY_MODE (SM8650) or "Low Latency Mode"; 0..1.
+            let ctrls = controls(enc.fd.as_raw_fd());
+            let found = ctrls.iter().find(|(_, name, max)| {
+                let n = name.to_lowercase().replace(['_', ' '], "");
+                *max == 1 && n.contains("lowlatency")
+            });
+            match found {
+                Some((id, name, _)) => {
+                    if enc.ctrl(*id, 1) {
+                        enc.low_latency = Some(name.clone());
+                    }
+                }
+                None => crate::log!("encoder: no low-latency mode"),
+            }
+        }
+        for &(id, v) in &c.extra_controls {
+            enc.ctrl(id, v);
+        }
 
         enc.raw_slots = enc.reqbufs(OUTPUT_MPLANE, c.raw_buffers)?;
         let n_coded = enc.reqbufs(CAPTURE_MPLANE, c.coded_buffers)?;
-        let heap = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(heap)
-            .with_context(|| format!("cannot open the DMA heap {heap}"))?;
         for _ in 0..n_coded {
-            enc.coded.push(Self::alloc(heap.as_raw_fd(), coded_size)?);
+            let fd = alloc(coded_size)?;
+            // SAFETY: mapping the start of a dma-buf at least coded_size long.
+            let map = unsafe {
+                libc::mmap(std::ptr::null_mut(), coded_size, libc::PROT_READ, libc::MAP_SHARED, fd.as_raw_fd(), 0)
+            };
+            if map == libc::MAP_FAILED {
+                bail!("cannot map a coded buffer: {}", io::Error::last_os_error());
+            }
+            enc.coded.push(CodedBuf { fd, map: map.cast(), size: coded_size });
         }
         for i in 0..n_coded {
             enc.queue_coded(i)?;
@@ -286,23 +370,6 @@ impl Encoder {
         put32(b, 20, 1); // V4L2_FIELD_NONE
         put32(b, 8 + 20, sizeimage);
         b[8 + 180] = 1; // one plane
-    }
-
-    fn alloc(heap: RawFd, size: usize) -> Result<CodedBuf> {
-        let mut a = [0u8; 24];
-        put64(&mut a, 0, size as u64);
-        put32(&mut a, 12, (libc::O_RDWR | libc::O_CLOEXEC) as u32);
-        ioctl(heap, DMA_HEAP_IOCTL_ALLOC, a.as_mut_ptr()).context("cannot allocate from the DMA heap")?;
-        // SAFETY: the ioctl returned a new fd we own.
-        let fd = unsafe { OwnedFd::from_raw_fd(get32(&a, 8) as RawFd) };
-        // SAFETY: mapping the whole dma-buf we just allocated.
-        let map = unsafe {
-            libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd.as_raw_fd(), 0)
-        };
-        if map == libc::MAP_FAILED {
-            bail!("cannot map a coded buffer: {}", io::Error::last_os_error());
-        }
-        Ok(CodedBuf { fd, map: map.cast(), size })
     }
 
     fn ctrl(&self, id: u32, value: i32) -> bool {
@@ -344,7 +411,7 @@ impl Encoder {
     }
 
     /// (index, bytesused, data_offset, flags, ts_us), or None if no buffer is done.
-    fn dqbuf(&self, buftype: u32) -> io::Result<Option<(u32, u32, u32, u32, u64)>> {
+    fn dqbuf(&self, buftype: u32) -> io::Result<Option<Dequeued>> {
         let mut plane = [0u8; PLANE_SIZE];
         let mut b = [0u8; BUF_SIZE];
         put32(&mut b, 4, buftype);

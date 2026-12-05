@@ -6,7 +6,8 @@ scrcpy. It is meant for anyone running Ubuntu Touch, not only for one phone, and
 Background and first measurements on the OnePlus Ace 5: [screen-capture.md](screen-capture.md).
 
 Status (2026-12-04): M0 and M1 done ([m0/](m0/README.md), [m1/](m1/README.md)). M2 in progress
-([m2/](m2/README.md)): the native server works on the Ace 5 and `pc/utcapture` uses it. The compositor's
+([m2/](m2/README.md)): the native server is done on the Ace 5 and `pc/utcapture` uses it; the second
+device (Stone) is next. The compositor's
 per-session leak (M1) is fixed in the Ace 5's port (giuliac-ut); other devices keep it until UBports
 takes the patches.
 

@@ -140,6 +140,8 @@ def server_command(a):
         args.append('--timing')
     if a.test_source:
         args += ['--source', 'test']
+    if a.rotate and a.server == 'native':
+        args += ['--rotate', str(a.rotate)]
     if a.server == 'native':
         return f'echo PID $$; cd {PHONE_DIR} && exec ./utcapture-server ' + ' '.join(shlex.quote(x) for x in args)
     return python_server_command(args)
@@ -188,6 +190,10 @@ def main():
     ap.add_argument('--test-source', action='store_true',
                     help='stream a moving test pattern instead of the screen (for tests)')
     ap.add_argument('--timing', action='store_true', help='log how long each stage takes on the phone')
+    ap.add_argument('--rotate', type=int, choices=[0, 90, 180, 270], default=0,
+                    help='turn the picture clockwise by this many degrees (90 or 270 for an app in landscape)')
+    ap.add_argument('--probe', action='store_true',
+                    help='print what the phone supports (for bug reports) and exit')
     ap.add_argument('--server', choices=['native', 'python'], default='native',
                     help="the phone side: utcapture-server (default) or M1's Python server")
     ap.add_argument('--version', action='version', version=f'utcapture {VERSION}')
@@ -201,6 +207,12 @@ def main():
         prepare_native(adb)
     else:
         prepare_python(adb)
+    if a.probe:
+        out = subprocess.run(adb.base + ['shell', f'cd {PHONE_DIR} && ./utcapture-server --probe 2>&1'],
+                             capture_output=True, text=True)
+        print(f'utcapture {VERSION} (PC)')
+        print('\n'.join(l for l in out.stdout.splitlines() if not l.startswith(NOISE)))
+        sys.exit(out.returncode)
 
     if a.wifi:
         url = f'tcp://{phone_ip(adb)}:{a.port}'
