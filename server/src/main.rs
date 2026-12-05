@@ -15,6 +15,7 @@ mod display;
 mod gpu;
 mod mir;
 mod output;
+mod scrcpy;
 mod v4l2;
 
 use std::io::{Read, Write};
@@ -124,6 +125,13 @@ struct Args {
     /// used in landscape
     #[arg(long, default_value_t = 0, value_parser = parse_rotation)]
     rotate: u32,
+    /// speak scrcpy's protocol to scrcpy's client, which passes its version and key=value options
+    /// (started by pc/utcapture-adb in place of scrcpy's own server)
+    #[arg(long, value_name = "VERSION")]
+    scrcpy: Option<String>,
+    /// the scrcpy client's key=value options (with --scrcpy)
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+    scrcpy_options: Vec<String>,
     /// set an encoder control, ID=VALUE (ID in hex as 0x..., repeatable; spikes/m2/v4l2_ctrls.py lists them)
     #[arg(long, value_parser = parse_ctrl)]
     encoder_ctrl: Vec<(u32, i32)>,
@@ -330,7 +338,37 @@ fn capture_loop(sh: &Shared, cap: Capture) -> Result<Capture> {
     result.map(|()| cap)
 }
 
-fn drain_loop(sh: &Shared, out: &Output) -> Result<()> {
+/// Where coded frames go: the MPEG-TS server, or a scrcpy client.
+enum Sink {
+    Ts(Output),
+    Scrcpy(scrcpy::Stream),
+}
+
+impl Sink {
+    fn push(&self, data: Vec<u8>, ts_us: u64, frame_ns: u64, key: bool) -> Result<()> {
+        match self {
+            Sink::Ts(o) => o.push(data, ts_us * 1000, frame_ns, key),
+            Sink::Scrcpy(s) => s.push(&data, ts_us, key).context("the scrcpy client has gone")?,
+        }
+        Ok(())
+    }
+
+    fn end(&self) {
+        match self {
+            Sink::Ts(o) => o.end(),
+            Sink::Scrcpy(s) => s.close(),
+        }
+    }
+
+    fn stop(&self) {
+        match self {
+            Sink::Ts(o) => o.stop(),
+            Sink::Scrcpy(s) => s.close(),
+        }
+    }
+}
+
+fn drain_loop(sh: &Shared, out: &Sink) -> Result<()> {
     let frame_ns = 1_000_000_000 / sh.args.fps as u64;
     let mut deadline: Option<Instant> = None;
     let result = (|| -> Result<()> {
@@ -350,7 +388,7 @@ fn drain_loop(sh: &Shared, out: &Output) -> Result<()> {
                         if sh.args.timing {
                             sh.timing.lock().unwrap().pushed.push_back(Instant::now());
                         }
-                        out.push(c.data, c.ts_us * 1000, frame_ns, c.key);
+                        out.push(c.data, c.ts_us, frame_ns, c.key)?;
                     }
                     if c.last {
                         return Ok(());
@@ -620,13 +658,37 @@ fn stop_signals() -> libc::sigset_t {
 }
 
 fn run() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    let scrcpy = match &args.scrcpy {
+        Some(v) => Some(scrcpy::Params::parse(v, &args.scrcpy_options)?),
+        None => None,
+    };
+    if let Some(p) = &scrcpy {
+        if let Some(l) = &p.list {
+            println!("UTCapture's server stands in for scrcpy's: {l} is Android's, not available on Ubuntu Touch.");
+            println!("For what this phone supports: utcapture --probe");
+            return Ok(());
+        }
+        args.codec = p.codec;
+        if let Some(b) = p.video_bit_rate {
+            args.bitrate = b as f64 / 1e6;
+        }
+        if let Some(f) = p.max_fps {
+            args.fps = (f.round() as u32).clamp(1, args.fps.max(1));
+        }
+        if let Some(r) = p.rotate {
+            args.rotate = r;
+        }
+        log!("scrcpy {} client ({:?} stream format)", p.version, p.format);
+    }
     // Blocked here, before any thread starts, so every thread inherits it and the signals thread
     // receives them with sigwait.
     // SAFETY: valid signal set.
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &stop_signals(), std::ptr::null_mut()) };
     start_watchers(args.exit_on_stdin_eof)?;
-    gst::init()?;
+    if scrcpy.is_none() {
+        gst::init()?;
+    }
 
     if args.probe {
         return probe(&args);
@@ -634,7 +696,13 @@ fn run() -> Result<()> {
 
     let mut mir = Mir::connect(&args.mir_socket)?;
     let screen = mir.output()?;
-    let ((cw, ch), (w, h)) = parse_size(&args.size, screen.width, screen.height, args.rotate)?;
+    let ((mut cw, mut ch), (mut w, mut h)) = parse_size(&args.size, screen.width, screen.height, args.rotate)?;
+    if let Some(m) = scrcpy.as_ref().map(|p| p.max_size).filter(|&m| m > 0 && w.max(h) > m) {
+        // scrcpy's --max-size: the long edge.
+        let f = m as f64 / w.max(h) as f64;
+        let even = |v: u32| ((v as f64 * f / 2.0).floor() as u32) * 2;
+        (w, h, cw, ch) = (even(w), even(h), even(cw), even(ch));
+    }
     let device = match &args.encoder {
         Some(d) => d.clone(),
         None => find_encoder(args.codec)?,
@@ -686,10 +754,12 @@ fn run() -> Result<()> {
         finishing: AtomicBool::new(false),
         base_ns: AtomicU64::new(0),
     });
-    let out = {
+    let out = Arc::new(if let Some(p) = &scrcpy {
+        Sink::Scrcpy(scrcpy::Stream::open(p, w, h, || request_stop("the scrcpy client has gone"))?)
+    } else {
         let (s1, s2) = (sh.clone(), sh.clone());
         let a = &sh.args;
-        Arc::new(Output::new(
+        Sink::Ts(Output::new(
             a.codec,
             a.container,
             a.ts_alignment,
@@ -715,22 +785,26 @@ fn run() -> Result<()> {
                 }
             },
         )?)
-    };
+    });
 
     let main_loop = glib::MainLoop::new(None, false);
-    let bus = out.pipeline.bus().context("no bus")?;
-    let ml = main_loop.clone();
-    let _watch = bus.add_watch(move |_, msg| {
-        match msg.view() {
-            gst::MessageView::Error(e) => {
-                log!("stream error: {} ({:?})", e.error(), e.debug());
-                ml.quit();
-            }
-            gst::MessageView::Warning(w) => log!("stream warning: {}", w.error()),
-            _ => {}
+    let _watch = match &*out {
+        Sink::Ts(o) => {
+            let ml = main_loop.clone();
+            Some(o.pipeline.bus().context("no bus")?.add_watch(move |_, msg| {
+                match msg.view() {
+                    gst::MessageView::Error(e) => {
+                        log!("stream error: {} ({:?})", e.error(), e.debug());
+                        ml.quit();
+                    }
+                    gst::MessageView::Warning(w) => log!("stream warning: {}", w.error()),
+                    _ => {}
+                }
+                glib::ControlFlow::Continue
+            })?)
         }
-        glib::ControlFlow::Continue
-    })?;
+        Sink::Scrcpy(_) => None,
+    };
     {
         let ml = main_loop.clone();
         glib::timeout_add(Duration::from_millis(100), move || {
@@ -742,7 +816,14 @@ fn run() -> Result<()> {
         });
     }
 
-    sh.base_ns.store(out.start()?, Relaxed);
+    sh.base_ns.store(
+        match &*out {
+            Sink::Ts(o) => o.start()?,
+            // scrcpy's timestamps count from the stream's start, in microseconds.
+            Sink::Scrcpy(_) => mono_ns(),
+        },
+        Relaxed,
+    );
     if display::backlight_on() == Some(false) {
         log!("the screen is off: turning it on");
     }
@@ -765,7 +846,8 @@ fn run() -> Result<()> {
         let (s, o) = (sh.clone(), out.clone());
         thread::Builder::new().name("drain".into()).spawn(move || {
             if let Err(e) = drain_loop(&s, &o) {
-                log!("encoder stopped: {e:#}");
+                // A failed encoder, or the scrcpy client gone (its video socket closed): stop.
+                request_stop(&format!("stream stopped: {e:#}"));
             }
         })?
     };
@@ -774,7 +856,11 @@ fn run() -> Result<()> {
         thread::Builder::new().name("report".into()).spawn(move || report_loop(&s))?;
     }
 
-    println!("READY port={} size={w}x{h} codec={}", sh.args.port, format!("{:?}", sh.args.codec).to_lowercase());
+    if scrcpy.is_none() {
+        println!("READY port={} size={w}x{h} codec={}", sh.args.port, format!("{:?}", sh.args.codec).to_lowercase());
+    } else {
+        log!("streaming {w}x{h} {:?} to the scrcpy client", sh.args.codec);
+    }
     std::io::stdout().flush()?;
     RUNNING.store(true, Relaxed);
     if !STOP.load(Relaxed) {

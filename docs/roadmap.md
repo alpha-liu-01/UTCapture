@@ -6,7 +6,9 @@ scrcpy. It is meant for anyone running Ubuntu Touch, not only for one phone, and
 Background and first measurements on the OnePlus Ace 5: [screen-capture.md](screen-capture.md).
 
 Status (2026-12-05): M0 and M1 done ([m0/](m0/README.md), [m1/](m1/README.md)). M2 done
-([m2/](m2/README.md)): the native Rust server, used by `pc/utcapture`, on the Ace 5 and Stone. Next: M3. The compositor's
+([m2/](m2/README.md)): the native Rust server, used by `pc/utcapture`, on the Ace 5 and Stone. M3 done
+([m3/](m3/README.md)): scrcpy's client (3.1 to 5.0.1) shows and records the phone and makes it an OBS
+camera. Next: M4 (sound). The compositor's
 per-session leak (M1) is fixed in the Ace 5's port (giuliac-ut); other devices keep it until UBports
 takes the patches.
 
@@ -144,6 +146,11 @@ with a different encoder path.
 
 **Done when:** `utcapture --record=out.mkv` records the phone, and `utcapture --v4l2-sink=/dev/video10`
 appears in OBS as a camera.
+
+Result ([m3/](m3/README.md)): `utcapture-server --scrcpy` speaks scrcpy's two stream formats (2.x/3.x
+and 4.0 to 5.0.1); `pc/utcapture-adb` makes scrcpy's client start it instead of its Android server.
+Recording, window and `--v4l2-sink` work (OBS checked); delay to a decoded frame about 39 ms (Ace 5),
+52 ms (Stone). Tested with scrcpy 3.1, 3.3.4, 4.0, 4.1, 5.0, 5.0.1.
 
 ### M4: Sound
 

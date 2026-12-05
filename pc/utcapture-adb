@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""adb, as scrcpy's client sees it, for an Ubuntu Touch phone (UTCapture).
+
+scrcpy's client copies its Android server (a .jar) to the phone and starts it with app_process. Run
+with ADB pointing here, two of its adb commands change and the others go to the real adb:
+
+    adb [-s S] push <scrcpy-server> /data/local/tmp/scrcpy-server.jar
+        -> makes sure utcapture-server is on the phone (~/utcapture/utcapture-server)
+    adb [-s S] shell CLASSPATH=... app_process / com.genymobile.scrcpy.Server VERSION key=value...
+        -> adb [-s S] shell ~/utcapture/utcapture-server [$UTCAPTURE_SERVER_ARGS] --scrcpy VERSION key=value...
+
+Environment: UTCAPTURE_REAL_ADB (the real adb; default: the first other adb on PATH),
+UTCAPTURE_SERVER (the server binary to copy), UTCAPTURE_SERVER_ARGS (extra server options).
+pc/utcapture sets them; to run scrcpy by hand: ADB=/path/to/utcapture-adb scrcpy --no-audio
+"""
+import hashlib
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PHONE_DIR = '/home/phablet/utcapture'
+JAR = '/data/local/tmp/scrcpy-server.jar'
+SERVER_CLASS = 'com.genymobile.scrcpy.Server'
+# adb's global options that take a value.
+GLOBAL_WITH_VALUE = {'-s', '-t', '-H', '-P', '-L'}
+
+
+def real_adb():
+    adb = os.environ.get('UTCAPTURE_REAL_ADB')
+    if adb:
+        return adb
+    me = os.path.realpath(__file__)
+    for d in os.environ.get('PATH', '').split(os.pathsep):
+        p = os.path.join(d, 'adb')
+        if os.access(p, os.X_OK) and os.path.realpath(p) != me:
+            return p
+    sys.exit('utcapture-adb: no adb found (set UTCAPTURE_REAL_ADB)')
+
+
+def server_bin():
+    return os.environ.get('UTCAPTURE_SERVER') or os.path.join(
+        HERE, '..', 'server', 'target', 'aarch64-unknown-linux-gnu', 'release', 'utcapture-server')
+
+
+def main():
+    adb = real_adb()
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        i += 2 if args[i] in GLOBAL_WITH_VALUE else 1
+    glob, cmd, rest = args[:i], (args[i] if i < len(args) else ''), args[i + 1:]
+
+    if cmd == 'push' and rest and rest[-1] == JAR:
+        # Ours instead of scrcpy's Android server; copied only when it changed.
+        src = server_bin()
+        if not os.path.exists(src):
+            sys.exit(f'utcapture-adb: no utcapture-server at {src} (build it: sh tools/cross/build.sh)')
+        sha = hashlib.sha256(open(src, 'rb').read()).hexdigest()
+        have = subprocess.run([adb] + glob + ['shell', f'sha256sum {PHONE_DIR}/utcapture-server 2>/dev/null'],
+                              capture_output=True, text=True).stdout.split(' ')[0]
+        if have != sha:
+            subprocess.run([adb] + glob + ['shell', f'mkdir -p {PHONE_DIR}'], check=True)
+            r = subprocess.run([adb] + glob + ['push', src, f'{PHONE_DIR}/utcapture-server'])
+            if r.returncode:
+                sys.exit(r.returncode)
+            subprocess.run([adb] + glob + ['shell', f'chmod 755 {PHONE_DIR}/utcapture-server'], check=True)
+        sys.exit(0)
+
+    if cmd == 'shell' and SERVER_CLASS in rest:
+        k = rest.index(SERVER_CLASS)
+        version, options = rest[k + 1], rest[k + 2:]
+        extra = shlex.split(os.environ.get('UTCAPTURE_SERVER_ARGS', ''))
+        remote = (f'cd {PHONE_DIR} && exec ./utcapture-server '
+                  + ' '.join(shlex.quote(x) for x in extra + ['--scrcpy', version] + options))
+        os.execv(adb, [adb] + glob + ['shell', remote])
+
+    os.execv(adb, [adb] + args)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,6 +1,6 @@
 [package]
 name = "utcapture-server"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "UTCapture's phone side: captures an Ubuntu Touch phone's screen and streams it as H.264/HEVC"
