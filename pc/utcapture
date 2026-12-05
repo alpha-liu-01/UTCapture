@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""UTCapture 0.3: show or record the screen of an Ubuntu Touch phone on this PC.
+"""UTCapture 0.4: show or record the screen of an Ubuntu Touch phone on this PC.
 
     utcapture                          show the screen in scrcpy's window, over USB
     utcapture --record out.mkv         record (and show; add --no-display to only record)
     utcapture --v4l2-sink=/dev/video10 a webcam for OBS (any other scrcpy option works the same way)
     utcapture --client ffplay --wifi   MPEG-TS over Wi-Fi, for ffplay, OBS's Media Source, any player
+    utcapture --no-audio               without the phone's sound (by default it comes along)
 
 The PC side is scrcpy's client when it is installed (2.0 or later; tested: 3.1 to 5.0.1), else
 ffplay / ffmpeg with an MPEG-TS stream. Needs adb. The phone needs developer mode (adb) and Ubuntu
@@ -23,7 +24,7 @@ import sys
 import threading
 import time
 
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER_BIN = os.environ.get('UTCAPTURE_SERVER') or os.path.join(
     HERE, '..', 'server', 'target', 'aarch64-unknown-linux-gnu', 'release', 'utcapture-server')
@@ -99,6 +100,8 @@ def server_command(a):
         args.append('--timing')
     if a.test_source:
         args += ['--source', 'test']
+    if a.no_audio:
+        args.append('--no-audio')
     if a.rotate:
         args += ['--rotate', str(a.rotate)]
     return f'echo PID $$; cd {PHONE_DIR} && exec ./utcapture-server ' + ' '.join(shlex.quote(x) for x in args)
@@ -114,6 +117,8 @@ def phone_ip(adb):
 
 def port_free(port):
     with socket.socket() as s:
+        # As a listener would: connections of the last run in TIME-WAIT do not hold the port.
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(('127.0.0.1', port))
             return True
@@ -139,11 +144,13 @@ def run_scrcpy(a, extra, adb, scrcpy, version):
         say(f'scrcpy {version} has not been tested with UTCapture (tested: {", ".join(SCRCPY_TESTED)})')
     if a.wifi:
         die('--wifi works with --client ffplay for now; scrcpy over Wi-Fi needs adb over TCP')
-    cmd = [scrcpy, '--no-audio', '--no-control', f'--max-fps={a.fps}',
+    cmd = [scrcpy, '--no-control', f'--max-fps={a.fps}',
            f'--video-bit-rate={a.bitrate:g}M', f'--video-codec={"h265" if a.codec == "hevc" else "h264"}',
            f'--window-height={a.window_height}', f'--window-title=UTCapture']
     if a.serial:
         cmd.append(f'--serial={a.serial}')
+    if a.no_audio:
+        cmd.append('--no-audio')
     if a.record:
         cmd.append(f'--record={a.record}')
     if a.no_display:
@@ -190,6 +197,7 @@ def main():
                     help='turn the picture clockwise by this many degrees (90 or 270 for an app in landscape)')
     ap.add_argument('--probe', action='store_true',
                     help='print what the phone supports (for bug reports) and exit')
+    ap.add_argument('--no-audio', action='store_true', help="no sound (by default what the phone's speaker plays is sent too)")
     ap.add_argument('--client', choices=['auto', 'scrcpy', 'ffplay'], default='auto',
                     help="scrcpy's client (auto: if installed) or ffplay with an MPEG-TS stream")
     ap.add_argument('--scrcpy', metavar='PATH', help="scrcpy's client to use (default: scrcpy on PATH)")

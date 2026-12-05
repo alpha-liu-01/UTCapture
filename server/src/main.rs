@@ -10,6 +10,7 @@ macro_rules! log {
     ($($t:tt)*) => { eprintln!("[utcapture] {}", format_args!($($t)*)) };
 }
 
+mod audio;
 mod dl;
 mod display;
 mod gpu;
@@ -112,6 +113,17 @@ struct Args {
     /// frames in flight between the GPU and the encoder
     #[arg(long, default_value_t = 4)]
     buffers: u32,
+    /// no sound (by default what the phone's speaker plays is sent too)
+    #[arg(long)]
+    no_audio: bool,
+    #[arg(long, value_enum, default_value = "opus")]
+    audio_codec: audio::AudioCodec,
+    /// kbit/s
+    #[arg(long, default_value_t = 128)]
+    audio_bitrate: u32,
+    /// PulseAudio source to record (default: the monitor of the default sink, what it plays)
+    #[arg(long, default_value = "@DEFAULT_MONITOR@")]
+    audio_device: String,
     /// how the GPU writes the encoder's frames
     #[arg(long, value_enum, default_value = "auto")]
     convert: ConvertArg,
@@ -686,9 +698,7 @@ fn run() -> Result<()> {
     // SAFETY: valid signal set.
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &stop_signals(), std::ptr::null_mut()) };
     start_watchers(args.exit_on_stdin_eof)?;
-    if scrcpy.is_none() {
-        gst::init()?;
-    }
+    gst::init()?;
 
     if args.probe {
         return probe(&args);
@@ -763,6 +773,11 @@ fn run() -> Result<()> {
             a.codec,
             a.container,
             a.ts_alignment,
+            (!a.no_audio && a.container == Container::Ts).then_some((
+                a.audio_device.as_str(),
+                a.audio_codec,
+                a.audio_bitrate * 1000,
+            )),
             &a.listen,
             a.port,
             move |joined, n| {
@@ -797,7 +812,12 @@ fn run() -> Result<()> {
                         log!("stream error: {} ({:?})", e.error(), e.debug());
                         ml.quit();
                     }
-                    gst::MessageView::Warning(w) => log!("stream warning: {}", w.error()),
+                    gst::MessageView::Warning(w) => log!(
+                        "stream warning from {}: {} ({})",
+                        w.src().map(|e| e.name().to_string()).unwrap_or_default(),
+                        w.error(),
+                        w.debug().unwrap_or_default()
+                    ),
                     _ => {}
                 }
                 glib::ControlFlow::Continue
@@ -824,6 +844,33 @@ fn run() -> Result<()> {
         },
         Relaxed,
     );
+    // scrcpy's sound goes on its own socket, from its own capture on the same clock.
+    let _audio = match (&*out, &scrcpy) {
+        (Sink::Scrcpy(st), Some(p)) if st.wants_audio() => {
+            let (o1, o2, s) = (out.clone(), out.clone(), sh.clone());
+            let codec = p.audio_codec.unwrap_or(audio::AudioCodec::Opus);
+            let bitrate = p.audio_bit_rate.unwrap_or(sh.args.audio_bitrate * 1000);
+            log!("sound: {} as {codec:?} at {} kbit/s", sh.args.audio_device, bitrate / 1000);
+            Some(audio::Audio::start(
+                &sh.args.audio_device,
+                codec,
+                bitrate,
+                move |cfg| {
+                    if let Sink::Scrcpy(st) = &*o1 {
+                        let _ = st.push_audio_config(&cfg);
+                    }
+                },
+                move |data, mono| {
+                    let base = s.base_ns.load(Relaxed);
+                    if let (Sink::Scrcpy(st), Some(t)) = (&*o2, mono.checked_sub(base))
+                        && st.push_audio(&data, t / 1000).is_err() {
+                            request_stop("the scrcpy client has gone");
+                        }
+                },
+            )?)
+        }
+        _ => None,
+    };
     if display::backlight_on() == Some(false) {
         log!("the screen is off: turning it on");
     }

@@ -8,7 +8,7 @@ Background and first measurements on the OnePlus Ace 5: [screen-capture.md](scre
 Status (2026-12-05): M0 and M1 done ([m0/](m0/README.md), [m1/](m1/README.md)). M2 done
 ([m2/](m2/README.md)): the native Rust server, used by `pc/utcapture`, on the Ace 5 and Stone. M3 done
 ([m3/](m3/README.md)): scrcpy's client (3.1 to 5.0.1) shows and records the phone and makes it an OBS
-camera. Next: M4 (sound). The compositor's
+camera. M4 done ([m4/](m4/README.md)): the phone's sound comes along, in sync. Next: M5 (release). The compositor's
 per-session leak (M1) is fixed in the Ace 5's port (giuliac-ut); other devices keep it until UBports
 takes the patches.
 
@@ -159,6 +159,10 @@ Recording, window and `--v4l2-sink` work (OBS checked); delay to a decoded frame
 - Keep sound and picture in sync: both use the same clock for timestamps.
 
 **Done when:** a recording made with M3 has sound in sync with the picture over 10 minutes.
+
+Result ([m4/](m4/README.md)): PulseAudio's monitor of the default sink, Opus by default (AAC, PCM on
+request), as scrcpy's audio stream and as a second MPEG-TS track, on the video's monotonic clock. A
+10-minute scrcpy recording on Stone: 609 of 609 flash/beep pairs, sound 6 to 16 ms ahead, no drift.
 
 ### M5: Public release (version 1.0)
 

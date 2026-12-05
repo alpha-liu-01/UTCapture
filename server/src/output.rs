@@ -17,6 +17,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 
+use crate::audio::{AudioCodec, source_description_for};
 use crate::v4l2::Codec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -70,10 +71,14 @@ pub struct Output {
 impl Output {
     /// `on_viewer(true)` when a viewer connects (ask the encoder for a keyframe), `on_viewer(false)`
     /// when one leaves; `on_sent()` after a frame's bytes went out (timing).
+    /// `audio`: the phone's sound as a second track (PulseAudio device, codec, bit/s); MPEG-TS
+    /// only, Opus or AAC.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         codec: Codec,
         container: Container,
         ts_alignment: u32,
+        audio: Option<(&str, AudioCodec, u32)>,
         listen: &str,
         port: u16,
         on_viewer: impl Fn(bool, usize) + Send + Sync + 'static,
@@ -84,19 +89,33 @@ impl Output {
             Codec::Hevc => ("video/x-h265", "h265parse"),
         };
         let mux = match container {
-            Container::Ts => format!("mpegtsmux alignment={ts_alignment} latency=0"),
-            Container::Raw => "identity".to_string(),
+            Container::Ts => format!("mpegtsmux name=mux alignment={ts_alignment} latency=0"),
+            Container::Raw => "identity name=mux".to_string(),
         };
-        let desc = format!(
+        let mut desc = format!(
             "appsrc name=src is-live=true format=time do-timestamp=false \
              caps=\"{caps},stream-format=byte-stream,alignment=au\" \
-             ! {parser} config-interval=-1 ! {mux} \
+             ! {parser} config-interval=-1 \
+             ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=2000000000 ! {mux} \
              ! appsink name=out sync=false emit-signals=false max-buffers=0 drop=false buffer-list=true"
         );
+        if let (Container::Ts, Some((device, acodec, bitrate))) = (container, audio) {
+            if acodec == AudioCodec::Raw {
+                anyhow::bail!("MPEG-TS carries Opus or AAC sound, not raw PCM");
+            }
+            // The muxer takes no sound before the first video frame: room for the start.
+            desc += &format!(
+                " {} ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=5000000000 ! mux.",
+                source_description_for(device, acodec, bitrate, true)
+            );
+        }
         let pipeline = gst::parse::launch(&desc)
             .context("cannot build the GStreamer pipeline")?
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow!("not a pipeline"))?;
+        // The video's timestamps are CLOCK_MONOTONIC minus the base time: the sound must run on
+        // the same clock (not PulseAudio's).
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
         let appsrc = pipeline
             .by_name("src")
             .and_then(|e| e.downcast::<gst_app::AppSrc>().ok())

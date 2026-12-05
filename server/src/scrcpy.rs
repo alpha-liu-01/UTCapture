@@ -21,6 +21,7 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
 
+use crate::audio::AudioCodec;
 use crate::v4l2::Codec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +48,9 @@ pub struct Params {
     pub max_fps: Option<f64>,
     pub video_bit_rate: Option<u32>,
     pub codec: Codec,
+    /// None: a codec we cannot give (the stream is then declared disabled).
+    pub audio_codec: Option<AudioCodec>,
+    pub audio_bit_rate: Option<u32>,
     /// Degrees clockwise, from `capture_orientation` (flips ignored).
     pub rotate: Option<u32>,
     /// A `list_*` request: answer and stop.
@@ -80,6 +84,8 @@ impl Params {
             max_fps: None,
             video_bit_rate: None,
             codec: Codec::H264,
+            audio_codec: Some(AudioCodec::Opus),
+            audio_bit_rate: None,
             rotate: None,
             list: None,
         };
@@ -116,6 +122,24 @@ impl Params {
                         _ => bail!("UTCapture's server encodes h264 or h265, not {v} (use --video-codec=h264 or h265)"),
                     }
                 }
+                "audio_codec" => {
+                    p.audio_codec = match v {
+                        "opus" => Some(AudioCodec::Opus),
+                        "aac" => Some(AudioCodec::Aac),
+                        "raw" => Some(AudioCodec::Raw),
+                        _ => {
+                            crate::log!("scrcpy: audio codec {v} is not available (opus, aac or raw are); no sound");
+                            None
+                        }
+                    }
+                }
+                "audio_bit_rate" => p.audio_bit_rate = v.parse().ok(),
+                // Only the device's output is available (what the speaker plays).
+                "audio_source" if v != "output" && v != "playback" => {
+                    crate::log!("scrcpy: audio source {v} is not available, only the output; no sound");
+                    p.audio_codec = None;
+                }
+                "audio_source" | "audio_dup" => {}
                 "capture_orientation" => {
                     let o = v.trim_start_matches('@');
                     p.rotate = o.trim_start_matches("flip").parse().ok().filter(|r| [0, 90, 180, 270].contains(r));
@@ -142,13 +166,42 @@ impl Params {
     }
 }
 
-/// The connection to the client: the video socket we write, the others kept open.
-pub struct Stream {
+/// One of the client's streams: packets with scrcpy's 12-byte header.
+struct Writer {
     format: Format,
-    codec: Codec,
     frame_meta: bool,
-    video: Mutex<UnixStream>,
-    _audio: Option<UnixStream>,
+    sock: Mutex<UnixStream>,
+}
+
+impl Writer {
+    fn packet(&self, v: &mut UnixStream, data: &[u8], pts_us: u64, config: bool, key: bool) -> std::io::Result<()> {
+        if self.frame_meta {
+            let (cfg, kf) = match self.format {
+                Format::V3 => (1u64 << 63, 1u64 << 62),
+                Format::V4 => (1u64 << 62, 1u64 << 61),
+            };
+            let flags = if config { cfg } else { (pts_us & (kf - 1)) | if key { kf } else { 0 } };
+            let mut h = [0u8; 12];
+            h[..8].copy_from_slice(&flags.to_be_bytes());
+            h[8..].copy_from_slice(&(data.len() as u32).to_be_bytes());
+            v.write_all(&h)?;
+        }
+        v.write_all(data)
+    }
+
+    fn close(&self) {
+        let _ = self.sock.lock().unwrap().shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// The connection to the client.
+pub struct Stream {
+    codec: Codec,
+    video: Writer,
+    /// The audio stream, if the client wants sound and we can give it.
+    audio: Option<Writer>,
+    /// A declared-disabled audio stream's socket, kept open like the Android server does.
+    _disabled_audio: Option<UnixStream>,
 }
 
 fn connect(name: &str) -> Result<UnixStream> {
@@ -213,6 +266,8 @@ impl Stream {
             Codec::Hevc => 0x6832_3635, // "h265"
         };
         let mut audio = audio;
+        // Sound unless the client wants none, or a codec or source we cannot give.
+        let sound = p.audio_codec.filter(|_| audio.is_some());
         if p.send_codec_meta {
             let mut h = codec_id.to_be_bytes().to_vec();
             match p.format {
@@ -228,9 +283,14 @@ impl Stream {
                 }
             }
             video.write_all(&h)?;
-            // No audio yet (M4): the stream is "explicitly disabled by the device".
             if let Some(a) = audio.as_mut() {
-                a.write_all(&0u32.to_be_bytes())?;
+                let id: u32 = match sound {
+                    Some(AudioCodec::Opus) => 0x6f70_7573, // "opus"
+                    Some(AudioCodec::Aac) => 0x0061_6163,  // "aac"
+                    Some(AudioCodec::Raw) => 0x0072_6177,  // "raw"
+                    None => 0,                             // "explicitly disabled by the device"
+                };
+                a.write_all(&id.to_be_bytes())?;
             }
         }
         if let Some(mut c) = control {
@@ -242,40 +302,51 @@ impl Stream {
                 on_closed();
             })?;
         }
-        Ok(Stream { format: p.format, codec: p.codec, frame_meta: p.send_frame_meta, video: Mutex::new(video), _audio: audio })
+        let w = |sock| Writer { format: p.format, frame_meta: p.send_frame_meta, sock: Mutex::new(sock) };
+        let (audio, disabled) = if sound.is_some() { (audio.map(w), None) } else { (None, audio) };
+        Ok(Stream { codec: p.codec, video: w(video), audio, _disabled_audio: disabled })
     }
 
-    fn packet(&self, v: &mut UnixStream, data: &[u8], pts_us: u64, config: bool, key: bool) -> std::io::Result<()> {
-        if self.frame_meta {
-            let (cfg, kf) = match self.format {
-                Format::V3 => (1u64 << 63, 1u64 << 62),
-                Format::V4 => (1u64 << 62, 1u64 << 61),
-            };
-            let flags = if config { cfg } else { (pts_us & (kf - 1)) | if key { kf } else { 0 } };
-            let mut h = [0u8; 12];
-            h[..8].copy_from_slice(&flags.to_be_bytes());
-            h[8..].copy_from_slice(&(data.len() as u32).to_be_bytes());
-            v.write_all(&h)?;
+    /// Whether the client gets sound (start the capture then).
+    pub fn wants_audio(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    /// The audio codec's setup data, before the first audio packet.
+    pub fn push_audio_config(&self, data: &[u8]) -> std::io::Result<()> {
+        match &self.audio {
+            Some(a) if !data.is_empty() => a.packet(&mut a.sock.lock().unwrap(), data, 0, true, false),
+            _ => Ok(()),
         }
-        v.write_all(data)
+    }
+
+    pub fn push_audio(&self, data: &[u8], pts_us: u64) -> std::io::Result<()> {
+        match &self.audio {
+            Some(a) => a.packet(&mut a.sock.lock().unwrap(), data, pts_us, false, false),
+            None => Ok(()),
+        }
     }
 
     /// One coded frame. Parameter sets at its start (SPS/PPS, and VPS for HEVC) go first as a
     /// config packet, as Android's MediaCodec delivers them and the client expects.
     pub fn push(&self, data: &[u8], pts_us: u64, key: bool) -> std::io::Result<()> {
         let split = config_len(data, self.codec);
-        let mut v = self.video.lock().unwrap();
+        let w = &self.video;
+        let mut v = w.sock.lock().unwrap();
         if split > 0 {
-            self.packet(&mut v, &data[..split], 0, true, false)?;
+            w.packet(&mut v, &data[..split], 0, true, false)?;
         }
         if split < data.len() {
-            self.packet(&mut v, &data[split..], pts_us, false, key)?;
+            w.packet(&mut v, &data[split..], pts_us, false, key)?;
         }
         Ok(())
     }
 
     pub fn close(&self) {
-        let _ = self.video.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        self.video.close();
+        if let Some(a) = &self.audio {
+            a.close();
+        }
     }
 }
 
