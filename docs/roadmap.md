@@ -8,7 +8,8 @@ Background and first measurements on the OnePlus Ace 5: [screen-capture.md](scre
 Status (2026-12-05): M0 and M1 done ([m0/](m0/README.md), [m1/](m1/README.md)). M2 done
 ([m2/](m2/README.md)): the native Rust server, used by `pc/utcapture`, on the Ace 5 and Stone. M3 done
 ([m3/](m3/README.md)): scrcpy's client (3.1 to 5.0.1) shows and records the phone and makes it an OBS
-camera. M4 done ([m4/](m4/README.md)): the phone's sound comes along, in sync. Next: M5 (release). The compositor's
+camera. M4 done ([m4/](m4/README.md)): the phone's sound comes along, in sync. M5 ([m5/](m5/README.md)):
+version 1.0.0 is ready to publish (packages, user guide, device list, CI, issue templates). The compositor's
 per-session leak (M1) is fixed in the Ace 5's port (giuliac-ut); other devices keep it until UBports
 takes the patches.
 
@@ -172,6 +173,11 @@ request), as scrcpy's audio stream and as a second MPEG-TS track, on the video's
 - Device list: which phones work, with which encoder, filled from `--probe` reports.
 - Continuous integration: build every phone server variant, run the PC launcher's tests.
 - Issue templates that ask for the `--probe` output.
+
+Result ([m5/](m5/README.md)): a Debian package and a portable tarball (not a Flatpak or AppImage:
+the launcher runs the user's own adb and scrcpy), `make install`, a user guide, a list of phones,
+GitHub Actions (build, clippy, tests, packages, draft release on a tag), issue templates that ask for
+`utcapture --probe`. Publishing is the maintainer's step.
 
 ### Later
 

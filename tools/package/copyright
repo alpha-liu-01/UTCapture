@@ -1,0 +1,29 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: UTCapture
+Source: https://github.com/alpha-liu-01/UTCapture
+
+Files: *
+Copyright: 2026 alpha-liu-01
+License: GPL-3+
+
+Files: usr/lib/utcapture/utcapture-server
+Copyright: 2026 alpha-liu-01; the authors of the Rust crates listed below
+License: GPL-3+
+Comment: The phone server is built with Rust crates under permissive licences, all compatible
+ with GPL-3+ (server/Cargo.lock has the exact versions): MIT OR Apache-2.0 (anyhow, clap,
+ gstreamer, gstreamer-app, gstreamer-base, libc, and others), MIT (glib, gio and their -sys
+ crates, gstreamer-sys crates, and others), ISC (libloading), Unicode-3.0 (unicode-ident),
+ Unlicense OR MIT (memchr). On the phone it links GStreamer and GLib (LGPL-2.1+) from the
+ phone's own system; they are not part of this package.
+
+License: GPL-3+
+ This program is free software: you can redistribute it and/or modify it under the terms of
+ the GNU General Public License as published by the Free Software Foundation, either version
+ 3 of the License, or (at your option) any later version.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ See the GNU General Public License for more details.
+ .
+ On Debian systems, the complete text of the GNU General Public License version 3 can be
+ found in "/usr/share/common-licenses/GPL-3".

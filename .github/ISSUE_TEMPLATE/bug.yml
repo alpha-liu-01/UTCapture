@@ -1,0 +1,32 @@
+name: Something does not work
+description: A problem with UTCapture on your phone or PC
+labels: [bug]
+body:
+  - type: textarea
+    id: probe
+    attributes:
+      label: Output of `utcapture --probe`
+      description: Run it with the phone connected and unlocked, and paste all of it.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you ran, and what happened
+      description: The command, what it printed, and what you expected instead.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and port
+      placeholder: e.g. OnePlus Ace 5, giuliac-ut 2026-12-04
+    validations:
+      required: true
+  - type: input
+    id: pc
+    attributes:
+      label: PC distribution, UTCapture version, scrcpy version
+      placeholder: e.g. Ubuntu 26.04, utcapture 1.0.0, scrcpy 3.3.4

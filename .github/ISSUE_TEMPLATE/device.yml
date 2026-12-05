@@ -1,0 +1,32 @@
+name: My phone works (device report)
+description: Add a phone to the list in docs/devices.md
+labels: [device]
+body:
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and port
+      placeholder: e.g. Volla Phone X23, Ubuntu Touch 24.04 OTA
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: Output of `utcapture --probe`
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What works
+      options:
+        - label: The window (`utcapture`)
+        - label: Recording (`utcapture --record out.mkv`)
+        - label: Sound
+        - label: OBS camera (`--v4l2-sink`)
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Size, frame rate, anything you had to do first.

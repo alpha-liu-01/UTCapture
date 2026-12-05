@@ -1,0 +1,62 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH UTCAPTURE 1 "2026-12-05" "UTCapture 1.0.0" "User Commands"
+.SH NAME
+utcapture \- show, record and stream the screen of an Ubuntu Touch phone
+.SH SYNOPSIS
+.B utcapture
+[\fIoptions\fR] [\fIscrcpy options\fR]
+.SH DESCRIPTION
+.B utcapture
+shows the screen of an Ubuntu Touch 24.04 phone connected over USB (adb) in a
+window, records it with the phone's sound, or makes it a camera for OBS. It copies
+a small server to the phone (\fI/home/phablet/utcapture/\fR) and starts it; on the
+PC it uses scrcpy's client when installed, else ffplay with an MPEG-TS stream.
+Options it does not know are passed to scrcpy.
+.SH OPTIONS
+.TP
+.BR \-s ", " \-\-serial " " \fISERIAL\fR
+The phone, if several are connected.
+.TP
+.BR \-r ", " \-\-record " " \fIFILE\fR
+Record to FILE (.mkv, .mp4).
+.TP
+.B \-\-no\-display
+No window.
+.TP
+.B \-\-no\-audio
+Without the phone's sound.
+.TP
+.BR \-\-size " " \fIN\fR | \fIWxH\fR | full
+Width of the upright picture (default 1080), the exact size, or the screen's size.
+.TP
+.BR \-\-fps " " \fIN\fR
+Frames a second (default 60).
+.TP
+.BR \-\-bitrate " " \fIMBITS\fR
+Video bit rate in Mbit/s (default 16).
+.TP
+.BR \-\-codec " " h264 | hevc
+Video codec (default h264).
+.TP
+.BR \-\-rotate " " 0 | 90 | 180 | 270
+Turn the picture clockwise, for apps in landscape.
+.TP
+.B \-\-wifi
+Stream over Wi-Fi as MPEG-TS; anyone on the network can watch it.
+.TP
+.BR \-\-client " " auto | scrcpy | ffplay
+The PC side (default: scrcpy if installed).
+.TP
+.B \-\-probe
+Print what the phone supports, and stop. Include it in bug reports.
+.SH EXAMPLES
+.TP
+.B utcapture \-\-record game.mkv
+Show and record.
+.TP
+.B utcapture \-\-v4l2\-sink=/dev/video10 \-\-no\-display
+A camera for OBS (needs the v4l2loopback module loaded).
+.SH SEE ALSO
+.BR scrcpy (1),
+.BR adb (1).
+The user guide: \fI/usr/share/doc/utcapture/user-guide.md\fR.

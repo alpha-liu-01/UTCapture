@@ -6,7 +6,8 @@ clock as the picture.
 
 **Done when:** a recording made with M3 has sound in sync with the picture over 10 minutes.
 
-Started and done 2026-12-05, on Stone. **Status: done.**
+Started and done 2026-12-05, on Stone; checked on the Ace 5 (its Android-HAL sink) as well, 22 ms
+ahead. **Status: done.**
 - **10 minutes with scrcpy:** all 609 flashes of a test app matched their beeps. The sound was 6 to
   16 ms ahead of the picture (within one capture interval), with no drift.
 - **MPEG-TS:** in sync too (4 ms ahead).
@@ -18,7 +19,5 @@ Started and done 2026-12-05, on Stone. **Status: done.**
 
 ## Left for later
 
-- **The Ace 5:** not tried yet. Its sound setup may differ from Stone's (PulseAudio's sinks there); the
-  probe could list the PulseAudio sinks.
 - **The microphone:** scrcpy's `--audio-source=mic` gives a disabled stream for now.
 - **FLAC:** not offered (`flacenc` is not on the phone).

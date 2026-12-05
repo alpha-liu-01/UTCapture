@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Cross-build environment for utcapture-server: Ubuntu 24.04 host (the phone's glibc 2.39), arm64
-# target, Rust from rustup. Only GStreamer is linked at build time (Ubuntu 24.04's 1.24, the same
+# target, Rust from rustup. (The unit tests run on the build machine: tools/test/Dockerfile.) Only GStreamer is linked at build time (Ubuntu 24.04's 1.24, the same
 # release Ubuntu Touch 24.04 ships); Mir's client library, EGL and GLES are loaded at run time with
 # dlopen, so no UBports packages are needed here.
 FROM ubuntu:24.04

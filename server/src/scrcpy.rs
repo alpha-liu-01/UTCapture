@@ -377,3 +377,67 @@ fn config_len(d: &[u8], codec: Codec) -> usize {
     }
     if starts.is_empty() { 0 } else { d.len() }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn stream_format_follows_the_client_version() {
+        assert_eq!(Params::parse("3.3.4", &[]).unwrap().format, Format::V3);
+        assert_eq!(Params::parse("2.7", &[]).unwrap().format, Format::V3);
+        assert_eq!(Params::parse("4.0", &[]).unwrap().format, Format::V4);
+        assert_eq!(Params::parse("5.0.1", &[]).unwrap().format, Format::V4);
+        assert!(Params::parse("1.25", &[]).is_err());
+    }
+
+    #[test]
+    fn client_options() {
+        let p = Params::parse(
+            "5.0.1",
+            &args(&[
+                "scid=1a2b3c4d",
+                "log_level=info",
+                "audio=false",
+                "video_codec=h265",
+                "max_size=1280",
+                "max_fps=30",
+                "video_bit_rate=8000000",
+                "capture_orientation=@90",
+                "tunnel_forward=true",
+                "some_future_option=1",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(p.scid, Some(0x1a2b3c4d));
+        assert_eq!(p.socket_name(), "scrcpy_1a2b3c4d");
+        assert!(!p.audio && p.tunnel_forward && p.control);
+        assert_eq!(p.codec, Codec::Hevc);
+        assert_eq!((p.max_size, p.max_fps, p.video_bit_rate, p.rotate), (1280, Some(30.0), Some(8_000_000), Some(90)));
+        assert!(Params::parse("5.0.1", &args(&["video_codec=av1"])).is_err());
+        assert_eq!(Params::parse("5.0.1", &args(&["audio_codec=flac"])).unwrap().audio_codec, None);
+        assert_eq!(Params::parse("5.0.1", &args(&["audio_codec=aac"])).unwrap().audio_codec, Some(AudioCodec::Aac));
+        assert_eq!(Params::parse("5.0.1", &args(&["audio_source=mic"])).unwrap().audio_codec, None);
+        let raw = Params::parse("3.3.4", &args(&["raw_stream=true"])).unwrap();
+        assert!(!raw.send_device_meta && !raw.send_frame_meta && !raw.send_codec_meta && !raw.send_dummy_byte);
+    }
+
+    #[test]
+    fn parameter_sets_are_split_from_the_frame() {
+        // H.264: SPS (0x67), PPS (0x68), then an IDR slice (0x65).
+        let d = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9];
+        assert_eq!(config_len(&d, Codec::H264), 13);
+        // Only parameter sets: all of it is config.
+        assert_eq!(config_len(&d[..13], Codec::H264), 13);
+        // A slice first: no config.
+        assert_eq!(config_len(&[0, 0, 0, 1, 0x41, 7], Codec::H264), 0);
+        // HEVC: VPS (32 << 1 = 0x40), SPS (0x42), PPS (0x44), then an IDR (19 << 1 = 0x26).
+        let h = [0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1];
+        assert_eq!(config_len(&h, Codec::Hevc), 15);
+        assert_eq!(config_len(&[], Codec::H264), 0);
+    }
+}

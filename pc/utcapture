@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""UTCapture 0.4: show or record the screen of an Ubuntu Touch phone on this PC.
+"""UTCapture 1.0: show or record the screen of an Ubuntu Touch phone on this PC.
 
     utcapture                          show the screen in scrcpy's window, over USB
     utcapture --record out.mkv         record (and show; add --no-display to only record)
@@ -24,14 +24,27 @@ import sys
 import threading
 import time
 
-VERSION = '0.4.0'
+VERSION = '1.0.0'
 HERE = os.path.dirname(os.path.abspath(__file__))
-SERVER_BIN = os.environ.get('UTCAPTURE_SERVER') or os.path.join(
-    HERE, '..', 'server', 'target', 'aarch64-unknown-linux-gnu', 'release', 'utcapture-server')
-# Printed by libhybris on every start, harmless (it looks for a gralloc module this phone has not).
-NOISE = ('dlopen failed: file offset for the library "/vendor/lib64/hw/gralloc.default.so"',)
+
+
+def find_file(name, *candidates):
+    """The first candidate that exists: installed (lib/utcapture next to bin) or the repository."""
+    for c in candidates:
+        if os.path.exists(c):
+            return os.path.normpath(c)
+    return os.path.normpath(candidates[0])
+
+
+SERVER_BIN = os.environ.get('UTCAPTURE_SERVER') or find_file(
+    'utcapture-server',
+    os.path.join(HERE, '..', 'lib', 'utcapture', 'utcapture-server'),
+    os.path.join(HERE, '..', 'server', 'target', 'aarch64-unknown-linux-gnu', 'release', 'utcapture-server'))
+ADB_WRAPPER = find_file('utcapture-adb', os.path.join(HERE, '..', 'lib', 'utcapture', 'utcapture-adb'),
+                        os.path.join(HERE, 'utcapture-adb'))
+# Printed by libhybris on start on some phones, harmless (libraries the phone's Android has not).
+NOISE = ('dlopen failed:',)
 PHONE_DIR = '/home/phablet/utcapture'
-ADB_WRAPPER = os.path.join(HERE, 'utcapture-adb')
 # scrcpy versions this release was tested with; others of 2.0 and later should work (docs/m3/).
 SCRCPY_TESTED = ('3.1', '3.3.4', '4.0', '4.1', '5.0', '5.0.1')
 
@@ -135,15 +148,8 @@ def find_scrcpy(a):
     return path, version
 
 
-def run_scrcpy(a, extra, adb, scrcpy, version):
-    """Hands over to scrcpy's client, with our adb wrapper in front of adb."""
-    major = int(version.split('.')[0]) if version[:1].isdigit() else 0
-    if major < 2:
-        die(f'scrcpy {version} is too old; UTCapture needs 2.0 or later (or use --client ffplay)')
-    if version not in SCRCPY_TESTED:
-        say(f'scrcpy {version} has not been tested with UTCapture (tested: {", ".join(SCRCPY_TESTED)})')
-    if a.wifi:
-        die('--wifi works with --client ffplay for now; scrcpy over Wi-Fi needs adb over TCP')
+def scrcpy_command(a, extra, scrcpy):
+    """scrcpy's command line, and the options for our phone server (through utcapture-adb)."""
     cmd = [scrcpy, '--no-control', f'--max-fps={a.fps}',
            f'--video-bit-rate={a.bitrate:g}M', f'--video-codec={"h265" if a.codec == "hevc" else "h264"}',
            f'--window-height={a.window_height}', f'--window-title=UTCapture']
@@ -164,6 +170,19 @@ def run_scrcpy(a, extra, adb, scrcpy, version):
             server_args.append(flag)
     if a.test_source:
         server_args += ['--source', 'test']
+    return cmd, server_args
+
+
+def run_scrcpy(a, extra, adb, scrcpy, version):
+    """Hands over to scrcpy's client, with our adb wrapper in front of adb."""
+    major = int(version.split('.')[0]) if version[:1].isdigit() else 0
+    if major < 2:
+        die(f'scrcpy {version} is too old; UTCapture needs 2.0 or later (or use --client ffplay)')
+    if version not in SCRCPY_TESTED:
+        say(f'scrcpy {version} has not been tested with UTCapture (tested: {", ".join(SCRCPY_TESTED)})')
+    if a.wifi:
+        die('--wifi works with --client ffplay for now; scrcpy over Wi-Fi needs adb over TCP')
+    cmd, server_args = scrcpy_command(a, extra, scrcpy)
     env = dict(os.environ, ADB=ADB_WRAPPER, UTCAPTURE_REAL_ADB=adb.exe,
                UTCAPTURE_SERVER=SERVER_BIN, SCRCPY_SERVER_PATH=SERVER_BIN,
                UTCAPTURE_SERVER_ARGS=' '.join(shlex.quote(x) for x in server_args))
@@ -171,7 +190,7 @@ def run_scrcpy(a, extra, adb, scrcpy, version):
     os.execve(scrcpy, cmd, env)
 
 
-def main():
+def parser():
     ap = argparse.ArgumentParser(
         description='Show or record the screen of an Ubuntu Touch phone. Options not listed here are '
                     "passed to scrcpy's client (e.g. --v4l2-sink=/dev/video10).")
@@ -202,7 +221,11 @@ def main():
                     help="scrcpy's client (auto: if installed) or ffplay with an MPEG-TS stream")
     ap.add_argument('--scrcpy', metavar='PATH', help="scrcpy's client to use (default: scrcpy on PATH)")
     ap.add_argument('--version', action='version', version=f'utcapture {VERSION}')
-    a, extra = ap.parse_known_args()
+    return ap
+
+
+def main():
+    a, extra = parser().parse_known_args()
     # Over Wi-Fi scrcpy would need adb over TCP; the MPEG-TS stream goes over Wi-Fi by itself.
     use_ffplay = a.client == 'ffplay' or (a.client == 'auto' and a.wifi)
     scrcpy, scrcpy_version = (None, None) if use_ffplay else find_scrcpy(a)

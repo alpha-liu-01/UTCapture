@@ -42,8 +42,13 @@ def real_adb():
 
 
 def server_bin():
-    return os.environ.get('UTCAPTURE_SERVER') or os.path.join(
-        HERE, '..', 'server', 'target', 'aarch64-unknown-linux-gnu', 'release', 'utcapture-server')
+    if os.environ.get('UTCAPTURE_SERVER'):
+        return os.environ['UTCAPTURE_SERVER']
+    for c in (os.path.join(HERE, 'utcapture-server'),  # installed: lib/utcapture/
+              os.path.join(HERE, '..', 'server', 'target', 'aarch64-unknown-linux-gnu', 'release', 'utcapture-server')):
+        if os.path.exists(c):
+            return os.path.normpath(c)
+    return os.path.join(HERE, 'utcapture-server')
 
 
 def main():

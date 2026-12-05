@@ -111,3 +111,10 @@ late (ITU-R BT.1359).
 
 **The roadmap's condition is met:** a recording made with M3 (scrcpy) has sound in sync with the
 picture over 10 minutes.
+
+## The Ace 5
+
+The Ace 5 plays through Android's audio HAL (PulseAudio's `module-droid-card`, sink
+`sink.primary_output`, 48 kHz stereo) where Stone uses ALSA directly. Its monitor works the same way.
+The 30 s sync test with scrcpy 5.0.1 gave 33 of 33 pairs; the sound was ahead by a median of 22 ms
+(min −27, max +5, stdev 5.6).

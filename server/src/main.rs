@@ -1057,6 +1057,28 @@ fn probe(args: &Args) -> Result<()> {
             Err(e) => println!("capture {cw}x{ch}: {e:#}"),
         }
     }
+    if !args.no_audio {
+        // One second from PulseAudio's monitor of the default sink: the sound path works if PCM
+        // arrives (silence counts; nothing needs to play).
+        let bytes = Arc::new(AtomicU64::new(0));
+        let b = bytes.clone();
+        let r = audio::Audio::start(&args.audio_device, audio::AudioCodec::Raw, 0, |_| {}, move |d, _| {
+            b.fetch_add(d.len() as u64, Relaxed);
+        });
+        match r {
+            Ok(a) => {
+                thread::sleep(Duration::from_secs(1));
+                a.stop();
+                let n = bytes.load(Relaxed);
+                if n > 0 {
+                    println!("sound: {} via {}: works ({n} bytes of 48 kHz stereo in 1 s)", args.audio_device, audio::pulse_server());
+                } else {
+                    println!("sound: {} via {}: no samples in 1 s", args.audio_device, audio::pulse_server());
+                }
+            }
+            Err(e) => println!("sound: {e:#}"),
+        }
+    }
     drop(gpu);
     drop(enc);
     drop(mir);
@@ -1068,5 +1090,23 @@ fn main() {
     if let Err(e) = run() {
         log!("{e:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn sizes() {
+        // The short edge, keeping the aspect ratio, even.
+        assert_eq!(parse_size("1080", 1264, 2780, 0).unwrap(), ((1080, 2374), (1080, 2374)));
+        assert_eq!(parse_size("full", 1264, 2780, 0).unwrap(), ((1264, 2780), (1264, 2780)));
+        // Turned: the encoded size is turned, the capture stays in the panel's orientation.
+        assert_eq!(parse_size("1080", 1264, 2780, 90).unwrap(), ((1080, 2374), (2374, 1080)));
+        // WxH is the size as encoded.
+        assert_eq!(parse_size("1920x864", 1080, 2400, 270).unwrap(), ((864, 1920), (1920, 864)));
+        assert!(parse_size("32", 1080, 2400, 0).is_err());
+        assert!(parse_size("big", 1080, 2400, 0).is_err());
     }
 }
