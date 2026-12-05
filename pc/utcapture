@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""UTCapture 0.1: show or record the screen of an Ubuntu Touch phone on this PC.
+"""UTCapture 0.2: show or record the screen of an Ubuntu Touch phone on this PC.
 
     utcapture                      show the screen (ffplay), over USB
     utcapture --record out.mkv     record (and show; add --no-display to only record)
     utcapture --wifi               connect over Wi-Fi instead of USB (adb is still used to start)
 
 Needs adb, and ffplay / ffmpeg from FFmpeg. The phone needs developer mode (adb) and Ubuntu Touch 24.04.
+The phone side is utcapture-server (server/, built with tools/cross/build.sh); --server python runs
+M1's Python server instead (for comparisons).
 """
 import argparse
 import hashlib
@@ -20,9 +22,13 @@ import threading
 import time
 import urllib.request
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 HERE = os.path.dirname(os.path.abspath(__file__))
 PHONE_SRC = os.path.join(HERE, '..', 'phone')
+SERVER_BIN = os.environ.get('UTCAPTURE_SERVER') or os.path.join(
+    HERE, '..', 'server', 'target', 'aarch64-unknown-linux-gnu', 'release', 'utcapture-server')
+# Printed by libhybris on every start, harmless (it looks for a gralloc module this phone has not).
+NOISE = ('dlopen failed: file offset for the library "/vendor/lib64/hw/gralloc.default.so"',)
 PHONE_DIR = '/home/phablet/utcapture'
 CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME', os.path.expanduser('~/.cache')), 'utcapture')
 
@@ -99,7 +105,19 @@ def fetch_debs():
     return paths
 
 
-def prepare_phone(adb):
+def prepare_native(adb):
+    if not os.path.exists(SERVER_BIN):
+        die(f'no phone server at {SERVER_BIN}: build it with "sh tools/cross/build.sh" (needs Docker), '
+            'or run M1\'s Python server with --server python')
+    sha = hashlib.sha256(open(SERVER_BIN, 'rb').read()).hexdigest()
+    have = adb.shell(f'sha256sum {PHONE_DIR}/utcapture-server 2>/dev/null', check=False).split(' ')[0]
+    if have != sha:
+        adb.shell(f'mkdir -p {PHONE_DIR}')
+        adb.push(SERVER_BIN, f'{PHONE_DIR}/utcapture-server')
+        adb.shell(f'chmod 755 {PHONE_DIR}/utcapture-server')
+
+
+def prepare_python(adb):
     adb.shell(f'mkdir -p {PHONE_DIR}/phone {PHONE_DIR}/debs')
     for name in ('utcapture_server.py', 'v4l2enc.py'):
         adb.push(os.path.join(PHONE_SRC, name), f'{PHONE_DIR}/phone/{name}')
@@ -113,8 +131,6 @@ def prepare_phone(adb):
 
 
 def server_command(a):
-    env = (f'GI_TYPELIB_PATH={PHONE_DIR}/root/usr/lib/aarch64-linux-gnu/girepository-1.0 '
-           f'PYTHONPATH={PHONE_DIR}/root/usr/lib/python3/dist-packages')
     args = ['--size', a.size, '--fps', str(a.fps), '--bitrate', str(a.bitrate), '--codec', a.codec,
             '--port', str(a.port), '--listen', '0.0.0.0' if a.wifi else '127.0.0.1',
             '--exit-on-stdin-eof']
@@ -124,6 +140,14 @@ def server_command(a):
         args.append('--timing')
     if a.test_source:
         args += ['--source', 'test']
+    if a.server == 'native':
+        return f'echo PID $$; cd {PHONE_DIR} && exec ./utcapture-server ' + ' '.join(shlex.quote(x) for x in args)
+    return python_server_command(args)
+
+
+def python_server_command(args):
+    env = (f'GI_TYPELIB_PATH={PHONE_DIR}/root/usr/lib/aarch64-linux-gnu/girepository-1.0 '
+           f'PYTHONPATH={PHONE_DIR}/root/usr/lib/python3/dist-packages')
     return (f'echo PID $$; cd {PHONE_DIR} && exec env {env} python3 -u phone/utcapture_server.py '
             + ' '.join(shlex.quote(x) for x in args))
 
@@ -164,6 +188,8 @@ def main():
     ap.add_argument('--test-source', action='store_true',
                     help='stream a moving test pattern instead of the screen (for tests)')
     ap.add_argument('--timing', action='store_true', help='log how long each stage takes on the phone')
+    ap.add_argument('--server', choices=['native', 'python'], default='native',
+                    help="the phone side: utcapture-server (default) or M1's Python server")
     ap.add_argument('--version', action='version', version=f'utcapture {VERSION}')
     a = ap.parse_args()
     if a.no_display and not a.record:
@@ -171,7 +197,10 @@ def main():
 
     adb = Adb(a.serial)
     check_phone(adb)
-    prepare_phone(adb)
+    if a.server == 'native':
+        prepare_native(adb)
+    else:
+        prepare_python(adb)
 
     if a.wifi:
         url = f'tcp://{phone_ip(adb)}:{a.port}'
@@ -196,6 +225,8 @@ def main():
             elif line.startswith('READY'):
                 ready.set()
                 say('phone ready:', line[6:])
+            elif line.startswith(NOISE):
+                pass
             else:
                 print(line, file=sys.stderr, flush=True)
         ready.set()

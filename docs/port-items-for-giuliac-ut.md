@@ -8,13 +8,34 @@ own notes are UTCapture's `docs/m0/` and `docs/m1/`; the leak's first write-up i
 
 The items are numbered C1, C2, ... so they do not clash with UTDeck's P items.
 
-## Status and order (2026-12-04)
+## Status and order (2026-12-04, updated the same evening)
 
 | Item | State | Needed for |
 |---|---|---|
-| **C1** the system compositor leaks GPU memory on every screen capture session | **open**; two causes found in the source (one certain, one to confirm), fixes proposed below | anything that captures the screen: UTCapture, `mirscreencast`, screenshots through Mir. After roughly 30 to 60 captures the phone has to be restarted |
-| C2 `adb shell 'command'` gets no static TLS setting | open, small | any libhybris program run with `adb shell 'command'` (tests, scripts); UTCapture works around it |
+| **C1** the system compositor leaks GPU memory on every screen capture session | **fixed in giuliac-ut** (`mir-android2-platform-0003`, `mir1-0006`, in the image of 2026-12-04); see Outcome below | anything that captures the screen: UTCapture, `mirscreencast`, screenshots through Mir. After roughly 30 to 60 captures the phone had to be restarted |
+| C2 `adb shell 'command'` gets no static TLS setting | **fixed in giuliac-ut** (`patches/environment/0001`) | any libhybris program run with `adb shell 'command'` (tests, scripts); UTCapture works around it |
 | C3 Lomiri's own socket gives black captures | for reference, no change asked | explains why captures must use `/run/mir_socket` |
+| C4 Mir's Android client loses the format of a YUV buffer | for reference, found in M2; UTCapture works around it | any client that allocates a YUV buffer through Mir and imports it into EGL |
+
+## Outcome (2026-12-04)
+
+The port fixed C1 and C2 the same day. The analysis, the patches, the live tests and the boot check are
+in giuliac-ut's `docs/utcapture-port-items.md` (the copy of this document, with a "Done in
+giuliac-ut" section); this copy is not updated past this summary.
+
+- **C1:** cause A confirmed (`mir-android2-platform-0003` keys the EGLImage cache by display). Cause B
+  was B2: the session's GL context was left current on an IPC thread, so the driver never destroyed
+  it; `mir1-0006` makes it current only while a capture runs. The compositor now holds at most two
+  sessions' worth of depth buffers and context memory, and its `egl_image` memory stays the same to the
+  byte.
+- **C2:** `/etc/environment` sets the static TLS tunable for every PAM session (adb, ssh).
+- **Checked from UTCapture** (after the image was installed, 22:32): `adb shell` has
+  `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096`; `leak_test.sh 8 normal full term kill query` (40
+  sessions) left `egl_image` at 56,934,400 bytes throughout and `renderbuffer`, `gl` and `command` at
+  most two sessions' worth; every session started.
+- Both patches still have to go to UBports (giuliac-ut's `docs/stage7-sharing.md` lists them). Until
+  then every other Halium device on Ubuntu Touch 24.04 leaks as described below (cause A is in
+  mir-android2-platform, which they all use).
 
 ## C1. The system compositor leaks GPU memory on every screen capture session
 
@@ -206,6 +227,21 @@ environment), and only the system compositor's capture shows the screen. `/run/m
 `srwxrwxrwx`, so any user can capture through it. No change asked; noted because UBports' screencasting
 guide and the earlier notes name the other socket. Whether a capture through the system compositor
 should be open to every local user is a policy question for the port.
+
+## C4. For reference: Mir's Android client loses the format of a YUV buffer
+
+Found in UTCapture's M2 (`docs/m2/01-gpu-path.md`). A buffer allocated with
+`mir_extension_android_buffer`'s `allocate_buffer_android_sync` in a YUV format (here Qualcomm's
+`HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS`, 0x7FA30C04) is allocated correctly by the server (the native
+handle has the format, the right stride and size), but the client-side `mcla::Buffer` is made with
+`mga::to_mir_format(native_pf)`, which has no YUV formats, so the buffer's `ANativeWindowBuffer` says
+format 0 (`hal_pixel_format()` also returns 0), and `eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID)` fails
+with `EGL_BAD_PARAMETER`. (`mir-android2-platform`, `src/platforms/android/client/android_client_buffer_factory.cpp`,
+`create_buffer(package, native_pf, usage)`.)
+
+UTCapture writes the format into the `ANativeWindowBuffer` itself (after checking the struct's width
+and height), so no change is needed for it. A fix would keep the HAL format in `mcla::Buffer` for
+buffers allocated through the extension. Small; only worth doing alongside other work there.
 
 ## For reference: the hardware video encoder
 

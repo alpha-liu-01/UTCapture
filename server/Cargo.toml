@@ -1,0 +1,22 @@
+[package]
+name = "utcapture-server"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "UTCapture's phone side: captures an Ubuntu Touch phone's screen and streams it as H.264/HEVC"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+gio = "0.22"
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+libc = "0.2"
+libloading = "0.9"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

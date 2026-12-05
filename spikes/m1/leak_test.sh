@@ -15,6 +15,9 @@
 # (fewer when they are full size) every new capture fails with "Failed to obtain buffer stream from
 # screencast" (EGL_BAD_ALLOC inside the compositor). The script stops at the first failed session,
 # because a failed session leaks nothing and would look like a fix.
+#
+# Fixed on the OnePlus Ace 5 by giuliac-ut (2026-12-04): there the compositor holds at most two
+# sessions' worth, and egl_image stays flat. See docs/port-items-for-giuliac-ut.md, Outcome.
 set -u
 N=${1:-5}; shift || true
 KINDS=${*:-normal term kill query}

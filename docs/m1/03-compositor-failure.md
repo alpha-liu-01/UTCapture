@@ -5,6 +5,11 @@ it ends. After roughly 50 to 60 sessions, new captures fail until the compositor
 per session, not per frame, and larger captures leak more. UTCapture now uses one session per stream; the
 real fix belongs in the compositor (Mir 1.8).
 
+**Update (2026-12-04, evening): fixed in the port.** giuliac-ut patched mir-android2-platform and Mir
+1.8 the same day (cause A and cause B2 below); checked from UTCapture with `leak_test.sh` over 40
+sessions. Other devices keep leaking until UBports takes the patches. See
+[port-items-for-giuliac-ut.md](../port-items-for-giuliac-ut.md), Outcome.
+
 ## What happened
 
 At 20:44 on 2026-12-04, after a day of tests (roughly 50 to 60 capture sessions in M0 and M1), every new

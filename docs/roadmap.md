@@ -5,9 +5,10 @@ scrcpy. It is meant for anyone running Ubuntu Touch, not only for one phone, and
 
 Background and first measurements on the OnePlus Ace 5: [screen-capture.md](screen-capture.md).
 
-Status (2026-12-04): M0 and M1 done ([m0/](m0/README.md), [m1/](m1/README.md)). Next: M2. Known limit:
-the phone's compositor leaks GPU memory per capture session, so the phone needs a restart after roughly
-50 to 60 streams.
+Status (2026-12-04): M0 and M1 done ([m0/](m0/README.md), [m1/](m1/README.md)). M2 in progress
+([m2/](m2/README.md)): the native server works on the Ace 5 and `pc/utcapture` uses it. The compositor's
+per-session leak (M1) is fixed in the Ace 5's port (giuliac-ut); other devices keep it until UBports
+takes the patches.
 
 ## Principles
 
@@ -37,11 +38,12 @@ the phone's compositor leaks GPU memory per capture session, so the phone needs 
 
 ```
 PHONE  (utcapture-server, started over adb)
-  capture backend      mir-screencast on /run/mir_socket (now) | wayland-screencopy (future Mir 2)
+  capture backend      Mir 1 client API on /run/mir_socket, into our own buffers (M2) | wayland-screencopy (future Mir 2)
         |
-  convert              RGBA -> NV12: GPU shader (goal) or CPU (fallback)
+  convert              RGBA -> NV12 on the GPU, written into the encoder's buffers (M2 stage 1) |
+                       portable shader (planned) | CPU (fallback)
         |
-  encoder backend      v4l2-dmabuf   (own V4L2 code, DMA-heap buffers: Ace 5 /dev/video33, M0 stage 2)
+  encoder backend      v4l2-dmabuf   (own V4L2 code, dma-buf import: Ace 5 /dev/video33, M0 stage 2, M2)
                        v4l2h264enc   (GStreamer, for V4L2 drivers that support MMAP)
                        amc-hybris    (Android codecs through libhybris: gst-hybris has decoders only today)
                        openh264enc   (software fallback, low resolution only)
@@ -99,19 +101,24 @@ and dropped frames are measured.
 
 Result ([m1/](m1/README.md)): `pc/utcapture` works over USB and Wi-Fi; about 59 fps, no lost frames;
 median delay 82 ms from capture to a decoded picture, about 22 ms of it on the phone. Every capture
-session leaks GPU memory in the system compositor (3 to 10 MB, however it ends, not per frame).
+session leaked GPU memory in the system compositor (3 to 10 MB, however it ends, not per frame); fixed
+the same day in the Ace 5's port (giuliac-ut).
 
 ### M2: The real phone server
 
 A small native program, `utcapture-server`, written in **Rust**, with a minimal binding to Mir's client
-library, its own V4L2 encoder code (candidate: the `v4l2r` crate) and `gstreamer-rs` where GStreamer helps
+library, its own V4L2 encoder code (ported from M1's `v4l2enc.py`; the `v4l2r` crate was the candidate,
+but the driver's dma-buf-only quirks are easier in a few hundred lines of our own) and `gstreamer-rs` where GStreamer helps
 (muxing, audio, fallback encoders).
 
 - Capture inside the process with the Mir client library (`mir_screencast`) on `/run/mir_socket`, not
-  through a pipe. Keep **one capture session for the whole boot** (a long-lived phone-side process that
-  every stream uses), because each session leaks GPU memory in the compositor (M1 stage 3). Applies the `GLIBC_TUNABLES` fix itself by restarting with the variable set.
+  through a pipe. **Done** (stage 1, 2): into our own buffers, one session per stream. The roadmap
+  first planned one session per boot because of the compositor leak (M1 stage 3); the leak is fixed in
+  the Ace 5's port, so that waits until an unpatched device shows it matters. Applies the
+  `GLIBC_TUNABLES` fix itself by restarting with the variable set (done).
 - Colour conversion on the GPU, ideally rendering NV12 straight into the encoder's dmabufs (no CPU copy).
-  First question: can our own EGL context on libhybris read Mir's screencast buffer?
+  **Done on the Ace 5** (stage 1): `GL_EXT_YUV_target` into gralloc NV12 buffers whose dma-bufs the
+  encoder imports. A portable path for GPUs without it is still to do.
 - Real capture timestamps on every frame (M0's file played 3% fast without them).
 - Encoder detection: try the hardware encoders in order, fall back to software, report what was chosen.
 - Screen rotation: follow the phone's orientation, or let the PC rotate.
@@ -161,7 +168,8 @@ appears in OBS as a camera.
 
 ## Contributions upstream
 
-- Report the screencast leak in lomiri-system-compositor (M1 stage 3), with `spikes/m1/leak_test.sh`.
+- The screencast leak in lomiri-system-compositor (M1 stage 3): fixed in giuliac-ut
+  (`mir-android2-platform-0003`, `mir1-0006`), to be sent to UBports from there.
 - Report the `GLIBC_TUNABLES` fix for `mirscreencast` on libhybris devices to UBports, and that the trusted
   Lomiri socket gives black frames (only `/run/mir_socket` works).
 - Report to GStreamer: `v4l2h264enc` probes frame intervals only at the largest size (limits Qualcomm's
@@ -177,7 +185,7 @@ appears in OBS as a camera.
 | scrcpy changes its protocol | Pinned version list, tests per release, MPEG-TS output always available. |
 | Copying and converting 60 frames a second costs too much | Scale down before converting, GL conversion, or an encoder that takes RGBA. Measured in M0. |
 | Many ports have no V4L2 encoder, or one that needs special buffers | Several encoder backends with probing (see Architecture), software fallback at lower resolution. |
-| The compositor leaks GPU memory per capture session (proven in M1, every kind of ending) | One long-lived session per boot (M2); report to UBports with `spikes/m1/leak_test.sh`; fix in Mir 1.8 if possible. |
+| The compositor leaks GPU memory per capture session (proven in M1, every kind of ending) | Fixed in the Ace 5's port (giuliac-ut, 2026-12-04), patches for UBports listed there. Unpatched devices: about 14 MB or more per stream; one long-lived session per boot if that matters. |
 | mirscreencast disappears with Lomiri on Mir 2 | Pluggable capture, Wayland screen copy backend. |
 | Ubuntu Touch versions ship different GStreamer versions | 24.04 only for now; one server build per base if more are added. |
 

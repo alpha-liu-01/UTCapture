@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! V4L2 stateful (memory-to-memory) H.264/HEVC encoder that takes imported dma-bufs on both queues.
+//!
+//! Qualcomm's msm_vidc encoder supports neither MMAP, EXPBUF nor USERPTR buffers, so GStreamer's
+//! v4l2h264enc cannot drive it (docs/m0/02-encoder.md). The raw (OUTPUT) queue takes the NV12
+//! buffers the GPU has drawn (by their dma-buf fds); the coded (CAPTURE) queue gets buffers from a
+//! DMA heap, mapped for reading. Ported from phone/v4l2enc.py (M0, M1), with the same structure
+//! offsets (64-bit Linux).
+//!
+//! The raw side is used by one thread, the coded side by another; V4L2 serialises its queues.
+
+use std::fs::OpenOptions;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
+
+use anyhow::{Context, Result, bail};
+
+const fn ioc(dir: u64, ty: u8, nr: u64, size: u64) -> u64 {
+    (dir << 30) | (size << 16) | ((ty as u64) << 8) | nr
+}
+const fn iow(ty: u8, nr: u64, size: u64) -> u64 {
+    ioc(1, ty, nr, size)
+}
+const fn iowr(ty: u8, nr: u64, size: u64) -> u64 {
+    ioc(3, ty, nr, size)
+}
+
+const FMT_SIZE: usize = 208;
+const REQBUFS_SIZE: usize = 20;
+const BUF_SIZE: usize = 88;
+const PLANE_SIZE: usize = 64;
+const PARM_SIZE: usize = 204;
+const CTRL_SIZE: usize = 8;
+const ENC_CMD_SIZE: usize = 40;
+
+const VIDIOC_G_FMT: u64 = iowr(b'V', 4, FMT_SIZE as u64);
+const VIDIOC_S_FMT: u64 = iowr(b'V', 5, FMT_SIZE as u64);
+const VIDIOC_REQBUFS: u64 = iowr(b'V', 8, REQBUFS_SIZE as u64);
+const VIDIOC_QBUF: u64 = iowr(b'V', 15, BUF_SIZE as u64);
+const VIDIOC_DQBUF: u64 = iowr(b'V', 17, BUF_SIZE as u64);
+const VIDIOC_STREAMON: u64 = iow(b'V', 18, 4);
+const VIDIOC_STREAMOFF: u64 = iow(b'V', 19, 4);
+const VIDIOC_S_PARM: u64 = iowr(b'V', 22, PARM_SIZE as u64);
+const VIDIOC_S_CTRL: u64 = iowr(b'V', 28, CTRL_SIZE as u64);
+const VIDIOC_ENCODER_CMD: u64 = iowr(b'V', 77, ENC_CMD_SIZE as u64);
+const DMA_HEAP_IOCTL_ALLOC: u64 = iowr(b'H', 0, 24);
+const DMA_BUF_IOCTL_SYNC: u64 = iow(b'b', 0, 8);
+const DMA_BUF_SYNC_READ: u64 = 1;
+const DMA_BUF_SYNC_END: u64 = 4;
+
+const CAPTURE_MPLANE: u32 = 9;
+const OUTPUT_MPLANE: u32 = 10;
+const MEMORY_DMABUF: u32 = 4;
+const BUF_FLAG_KEYFRAME: u32 = 0x0000_0008;
+const BUF_FLAG_LAST: u32 = 0x0010_0000;
+const ENC_CMD_STOP: u32 = 1;
+
+const CID_GOP_SIZE: u32 = 0x0099_09cb;
+const CID_B_FRAMES: u32 = 0x0099_09ca;
+const CID_BITRATE_MODE: u32 = 0x0099_09ce; // 0 VBR, 1 CBR
+const CID_BITRATE: u32 = 0x0099_09cf;
+const CID_FORCE_KEY_FRAME: u32 = 0x0099_09e5;
+const CID_H264_PROFILE: u32 = 0x0099_0a6b; // 4 = high
+
+// Colour description of the raw frames, so the encoder writes it into the stream (VUI).
+const COLORSPACE_REC709: u32 = 3;
+const COLORSPACE_SMPTE170M: u32 = 1;
+const YCBCR_ENC_601: u8 = 1;
+const YCBCR_ENC_709: u8 = 2;
+const QUANTIZATION_LIM_RANGE: u8 = 2;
+const XFER_FUNC_709: u8 = 1;
+
+const VIDIOC_QUERYCAP: u64 = ioc(2, b'V', 0, 104);
+const VIDIOC_ENUM_FMT: u64 = iowr(b'V', 2, 64);
+const CAP_VIDEO_M2M_MPLANE: u32 = 0x0000_4000;
+
+/// The encoders among /dev/video*: memory-to-memory devices whose coded (CAPTURE) queue offers
+/// H.264 or HEVC. Returns (device, driver name, codecs).
+pub fn find_encoders() -> Vec<(String, String, Vec<Codec>)> {
+    let mut found = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/dev") else { return found };
+    let mut devs: Vec<String> = dir
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("video") && n[5..].parse::<u32>().is_ok())
+        .collect();
+    devs.sort_by_key(|n| n[5..].parse::<u32>().unwrap_or(0));
+    for n in devs {
+        let path = format!("/dev/{n}");
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&path)
+        else {
+            continue;
+        };
+        let fd = file.as_raw_fd();
+        let mut cap = [0u8; 104];
+        if ioctl(fd, VIDIOC_QUERYCAP, cap.as_mut_ptr()).is_err() || get32(&cap, 88) & CAP_VIDEO_M2M_MPLANE == 0 {
+            continue;
+        }
+        let driver = String::from_utf8_lossy(&cap[..16]).trim_end_matches('\0').to_string();
+        let mut codecs = Vec::new();
+        for i in 0..64 {
+            let mut d = [0u8; 64];
+            put32(&mut d, 0, i);
+            put32(&mut d, 4, CAPTURE_MPLANE);
+            if ioctl(fd, VIDIOC_ENUM_FMT, d.as_mut_ptr()).is_err() {
+                break;
+            }
+            for c in [Codec::H264, Codec::Hevc] {
+                if get32(&d, 44) == c.fourcc() && !codecs.contains(&c) {
+                    codecs.push(c);
+                }
+            }
+        }
+        if !codecs.is_empty() {
+            found.push((path, driver, codecs));
+        }
+    }
+    found
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    fn fourcc(self) -> u32 {
+        u32::from_le_bytes(*match self {
+            Codec::H264 => b"H264",
+            Codec::Hevc => b"HEVC",
+        })
+    }
+}
+
+pub struct Config {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+    pub codec: Codec,
+    pub gop_frames: u32,
+    pub bt709: bool,
+    pub raw_buffers: u32,
+    pub coded_buffers: u32,
+}
+
+fn put32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], off: usize, v: u64) {
+    b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn get32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+fn get64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
+}
+
+fn ioctl(fd: RawFd, req: u64, arg: *mut u8) -> io::Result<()> {
+    // SAFETY: arg points to a buffer of the size encoded in req.
+    if unsafe { libc::ioctl(fd, req as _, arg) } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// A coded-frame buffer: DMA-heap memory, mapped for reading.
+struct CodedBuf {
+    fd: OwnedFd,
+    map: *mut u8,
+    size: usize,
+}
+
+pub struct Coded {
+    pub data: Vec<u8>,
+    pub ts_us: u64,
+    pub key: bool,
+    pub last: bool,
+}
+
+pub struct Encoder {
+    fd: OwnedFd,
+    /// Bytes per luma line the encoder expects.
+    pub stride: u32,
+    /// Offset of the chroma plane.
+    pub uv_offset: u32,
+    /// Bytes of one raw frame.
+    pub raw_size: u32,
+    /// Raw buffer slots the driver set up (at least the number asked for).
+    pub raw_slots: u32,
+    coded: Vec<CodedBuf>,
+}
+
+// The mapped coded buffers are only read by the thread that dequeues them.
+unsafe impl Send for Encoder {}
+unsafe impl Sync for Encoder {}
+
+impl Encoder {
+    pub fn open(device: &str, heap: &str, c: &Config) -> Result<Encoder> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(device)
+            .with_context(|| format!("cannot open the encoder {device}"))?;
+        let fd: OwnedFd = file.into();
+        let v = fd.as_raw_fd();
+
+        let mut f = [0u8; FMT_SIZE];
+        Self::fmt(&mut f, CAPTURE_MPLANE, c.width, c.height, c.codec.fourcc(), 4 << 20);
+        ioctl(v, VIDIOC_S_FMT, f.as_mut_ptr()).context("encoder: coded format")?;
+
+        let mut f = [0u8; FMT_SIZE];
+        Self::fmt(&mut f, OUTPUT_MPLANE, c.width, c.height, u32::from_le_bytes(*b"NV12"), 0);
+        if c.bt709 {
+            put32(&mut f, 8 + 16, COLORSPACE_REC709);
+            f[8 + 182] = YCBCR_ENC_709;
+        } else {
+            put32(&mut f, 8 + 16, COLORSPACE_SMPTE170M);
+            f[8 + 182] = YCBCR_ENC_601;
+        }
+        f[8 + 183] = QUANTIZATION_LIM_RANGE;
+        f[8 + 184] = XFER_FUNC_709;
+        ioctl(v, VIDIOC_S_FMT, f.as_mut_ptr()).context("encoder: raw format")?;
+        let (w, h) = (get32(&f, 8), get32(&f, 12));
+        if (w, h) != (c.width, c.height) {
+            bail!("the encoder refused {}x{} (offered {w}x{h})", c.width, c.height);
+        }
+        let raw_size = get32(&f, 8 + 20);
+        let stride = match get32(&f, 8 + 24) {
+            0 => c.width,
+            s => s,
+        };
+        // Qualcomm's NV12: the chroma plane follows the luma plane padded to 32 lines.
+        let uv_offset = stride * c.height.div_ceil(32) * 32;
+
+        let mut f = [0u8; FMT_SIZE];
+        put32(&mut f, 0, CAPTURE_MPLANE);
+        ioctl(v, VIDIOC_G_FMT, f.as_mut_ptr()).context("encoder: coded format")?;
+        let coded_size = get32(&f, 8 + 20) as usize;
+
+        let mut p = [0u8; PARM_SIZE];
+        put32(&mut p, 0, OUTPUT_MPLANE);
+        put32(&mut p, 12, 1);
+        put32(&mut p, 16, c.fps);
+        ioctl(v, VIDIOC_S_PARM, p.as_mut_ptr()).context("encoder: frame rate")?;
+
+        let mut enc = Encoder { fd, stride, uv_offset, raw_size, raw_slots: 0, coded: Vec::new() };
+        enc.ctrl(CID_BITRATE_MODE, 0);
+        enc.ctrl(CID_BITRATE, c.bitrate as i32);
+        enc.ctrl(CID_GOP_SIZE, c.gop_frames.max(1) as i32);
+        enc.ctrl(CID_B_FRAMES, 0);
+        if c.codec == Codec::H264 {
+            enc.ctrl(CID_H264_PROFILE, 4);
+        }
+
+        enc.raw_slots = enc.reqbufs(OUTPUT_MPLANE, c.raw_buffers)?;
+        let n_coded = enc.reqbufs(CAPTURE_MPLANE, c.coded_buffers)?;
+        let heap = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(heap)
+            .with_context(|| format!("cannot open the DMA heap {heap}"))?;
+        for _ in 0..n_coded {
+            enc.coded.push(Self::alloc(heap.as_raw_fd(), coded_size)?);
+        }
+        for i in 0..n_coded {
+            enc.queue_coded(i)?;
+        }
+        for t in [OUTPUT_MPLANE, CAPTURE_MPLANE] {
+            let mut a = t.to_le_bytes();
+            ioctl(v, VIDIOC_STREAMON, a.as_mut_ptr()).context("encoder: start")?;
+        }
+        Ok(enc)
+    }
+
+    fn fmt(b: &mut [u8; FMT_SIZE], buftype: u32, w: u32, h: u32, pixfmt: u32, sizeimage: u32) {
+        put32(b, 0, buftype);
+        put32(b, 8, w);
+        put32(b, 12, h);
+        put32(b, 16, pixfmt);
+        put32(b, 20, 1); // V4L2_FIELD_NONE
+        put32(b, 8 + 20, sizeimage);
+        b[8 + 180] = 1; // one plane
+    }
+
+    fn alloc(heap: RawFd, size: usize) -> Result<CodedBuf> {
+        let mut a = [0u8; 24];
+        put64(&mut a, 0, size as u64);
+        put32(&mut a, 12, (libc::O_RDWR | libc::O_CLOEXEC) as u32);
+        ioctl(heap, DMA_HEAP_IOCTL_ALLOC, a.as_mut_ptr()).context("cannot allocate from the DMA heap")?;
+        // SAFETY: the ioctl returned a new fd we own.
+        let fd = unsafe { OwnedFd::from_raw_fd(get32(&a, 8) as RawFd) };
+        // SAFETY: mapping the whole dma-buf we just allocated.
+        let map = unsafe {
+            libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd.as_raw_fd(), 0)
+        };
+        if map == libc::MAP_FAILED {
+            bail!("cannot map a coded buffer: {}", io::Error::last_os_error());
+        }
+        Ok(CodedBuf { fd, map: map.cast(), size })
+    }
+
+    fn ctrl(&self, id: u32, value: i32) -> bool {
+        let mut b = [0u8; CTRL_SIZE];
+        put32(&mut b, 0, id);
+        put32(&mut b, 4, value as u32);
+        match ioctl(self.fd.as_raw_fd(), VIDIOC_S_CTRL, b.as_mut_ptr()) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log!("encoder: control {id:#x}={value} refused: {e}");
+                false
+            }
+        }
+    }
+
+    fn reqbufs(&self, buftype: u32, count: u32) -> Result<u32> {
+        let mut b = [0u8; REQBUFS_SIZE];
+        put32(&mut b, 0, count);
+        put32(&mut b, 4, buftype);
+        put32(&mut b, 8, MEMORY_DMABUF);
+        ioctl(self.fd.as_raw_fd(), VIDIOC_REQBUFS, b.as_mut_ptr()).context("encoder: buffers")?;
+        Ok(get32(&b, 0))
+    }
+
+    fn qbuf(&self, buftype: u32, index: u32, fd: RawFd, bytesused: u32, length: u32, ts_us: u64) -> io::Result<()> {
+        let mut plane = [0u8; PLANE_SIZE];
+        put32(&mut plane, 0, bytesused);
+        put32(&mut plane, 4, length);
+        put32(&mut plane, 8, fd as u32);
+        let mut b = [0u8; BUF_SIZE];
+        put32(&mut b, 0, index);
+        put32(&mut b, 4, buftype);
+        put64(&mut b, 24, ts_us / 1_000_000);
+        put64(&mut b, 32, ts_us % 1_000_000);
+        put32(&mut b, 60, MEMORY_DMABUF);
+        put64(&mut b, 64, plane.as_mut_ptr() as u64);
+        put32(&mut b, 72, 1);
+        ioctl(self.fd.as_raw_fd(), VIDIOC_QBUF, b.as_mut_ptr())
+    }
+
+    /// (index, bytesused, data_offset, flags, ts_us), or None if no buffer is done.
+    fn dqbuf(&self, buftype: u32) -> io::Result<Option<(u32, u32, u32, u32, u64)>> {
+        let mut plane = [0u8; PLANE_SIZE];
+        let mut b = [0u8; BUF_SIZE];
+        put32(&mut b, 4, buftype);
+        put32(&mut b, 60, MEMORY_DMABUF);
+        put64(&mut b, 64, plane.as_mut_ptr() as u64);
+        put32(&mut b, 72, 1);
+        match ioctl(self.fd.as_raw_fd(), VIDIOC_DQBUF, b.as_mut_ptr()) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let ts = get64(&b, 24) * 1_000_000 + get64(&b, 32);
+        Ok(Some((get32(&b, 0), get32(&plane, 0), get32(&plane, 16), get32(&b, 12), ts)))
+    }
+
+    fn queue_coded(&self, i: u32) -> Result<()> {
+        let c = &self.coded[i as usize];
+        self.qbuf(CAPTURE_MPLANE, i, c.fd.as_raw_fd(), 0, c.size as u32, 0).context("encoder: queue a coded buffer")
+    }
+
+    /// Queues raw slot `index`, holding the NV12 frame in dma-buf `fd` (`length` bytes).
+    pub fn queue_raw(&self, index: u32, fd: RawFd, length: u32, ts_us: u64) -> io::Result<()> {
+        self.qbuf(OUTPUT_MPLANE, index, fd, self.raw_size, length, ts_us)
+    }
+
+    /// A raw slot the encoder has finished with, if any.
+    pub fn reclaim_raw(&self) -> io::Result<Option<u32>> {
+        Ok(self.dqbuf(OUTPUT_MPLANE)?.map(|r| r.0))
+    }
+
+    /// Waits up to `timeout_ms` for a raw slot (`coded` false) or a coded frame (`coded` true).
+    pub fn wait(&self, coded: bool, timeout_ms: i32) {
+        let events = if coded { libc::POLLIN } else { libc::POLLOUT };
+        let mut p = libc::pollfd { fd: self.fd.as_raw_fd(), events, revents: 0 };
+        // SAFETY: one valid pollfd.
+        unsafe { libc::poll(&mut p, 1, timeout_ms) };
+    }
+
+    /// The next coded frame, or None if none is ready.
+    pub fn next_coded(&self) -> Result<Option<Coded>> {
+        let r = match self.dqbuf(CAPTURE_MPLANE) {
+            Ok(r) => r,
+            Err(e) if e.raw_os_error() == Some(libc::EPIPE) => {
+                return Ok(Some(Coded { data: Vec::new(), ts_us: 0, key: false, last: true }));
+            }
+            Err(e) => return Err(e).context("encoder: coded frame"),
+        };
+        let Some((idx, used, off, flags, ts_us)) = r else { return Ok(None) };
+        let c = &self.coded[idx as usize];
+        let mut data = Vec::new();
+        if used > off && (used as usize) <= c.size {
+            let sync = |f: u64| {
+                let mut a = f.to_le_bytes();
+                let _ = ioctl(c.fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC, a.as_mut_ptr());
+            };
+            sync(DMA_BUF_SYNC_READ);
+            // SAFETY: within the mapping; the encoder is done with this buffer until requeued.
+            data.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(c.map.add(off as usize), (used - off) as usize)
+            });
+            sync(DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END);
+        }
+        let last = flags & BUF_FLAG_LAST != 0;
+        if !last {
+            self.queue_coded(idx)?;
+        }
+        Ok(Some(Coded { data, ts_us, key: flags & BUF_FLAG_KEYFRAME != 0, last }))
+    }
+
+    pub fn request_keyframe(&self) {
+        self.ctrl(CID_FORCE_KEY_FRAME, 1);
+    }
+
+    /// Asks the encoder to finish: the last coded frame then comes with `last` set.
+    pub fn stop(&self) {
+        let mut cmd = [0u8; ENC_CMD_SIZE];
+        put32(&mut cmd, 0, ENC_CMD_STOP);
+        let _ = ioctl(self.fd.as_raw_fd(), VIDIOC_ENCODER_CMD, cmd.as_mut_ptr());
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        for t in [OUTPUT_MPLANE, CAPTURE_MPLANE] {
+            let mut a = t.to_le_bytes();
+            let _ = ioctl(self.fd.as_raw_fd(), VIDIOC_STREAMOFF, a.as_mut_ptr());
+        }
+        for c in &self.coded {
+            // SAFETY: the mapping made in alloc().
+            unsafe { libc::munmap(c.map.cast(), c.size) };
+        }
+    }
+}
