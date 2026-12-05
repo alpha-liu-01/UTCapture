@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""UTCapture 0.1: show or record the screen of an Ubuntu Touch phone on this PC.
+
+    utcapture                      show the screen (ffplay), over USB
+    utcapture --record out.mkv     record (and show; add --no-display to only record)
+    utcapture --wifi               connect over Wi-Fi instead of USB (adb is still used to start)
+
+Needs adb, and ffplay / ffmpeg from FFmpeg. The phone needs developer mode (adb) and Ubuntu Touch 24.04.
+"""
+import argparse
+import hashlib
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+VERSION = '0.1.0'
+HERE = os.path.dirname(os.path.abspath(__file__))
+PHONE_SRC = os.path.join(HERE, '..', 'phone')
+PHONE_DIR = '/home/phablet/utcapture'
+CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME', os.path.expanduser('~/.cache')), 'utcapture')
+
+# GStreamer's Python bindings for Ubuntu 24.04 arm64, which Ubuntu Touch does not install. They are
+# unpacked into PHONE_DIR/root on the phone; the system is not changed. Versions match the phone's
+# GStreamer 1.24.2 exactly.
+PORTS = 'https://ports.ubuntu.com/ubuntu-ports/pool'
+DEBS = [
+    (f'{PORTS}/main/g/gstreamer1.0/gir1.2-gstreamer-1.0_1.24.2-1ubuntu0.2_arm64.deb',
+     'd93772232a52381588c8b32d5d18aae8efbd234c9667bf58933be8c1940fcb72'),
+    (f'{PORTS}/main/g/gst-plugins-base1.0/gir1.2-gst-plugins-base-1.0_1.24.2-1ubuntu0.7_arm64.deb',
+     '0f20138a9be2ac66f3a6a604a23fcfeff751029701437b2204c7d5e7f521d4c7'),
+    (f'{PORTS}/universe/g/gst-python1.0/python3-gst-1.0_1.24.1-1_arm64.deb',
+     'd22644c6e0038911fcf7bb98d5d7a3bc0b59e81d08ba69d9fb5fb9da0e840435'),
+]
+DEPS_STAMP = f'{PHONE_DIR}/root/.utcapture-deps-1'
+
+
+def say(*a):
+    print('utcapture:', *a, file=sys.stderr, flush=True)
+
+
+def die(msg):
+    say(msg)
+    sys.exit(1)
+
+
+class Adb:
+    def __init__(self, serial):
+        self.base = ['adb'] + (['-s', serial] if serial else [])
+
+    def run(self, *args, check=True):
+        r = subprocess.run(self.base + list(args), capture_output=True, text=True)
+        if check and r.returncode != 0:
+            die(f'adb {" ".join(args)} failed: {(r.stderr or r.stdout).strip()}')
+        return r.stdout
+
+    def shell(self, cmd, check=True):
+        return self.run('shell', cmd, check=check)
+
+    def push(self, src, dst):
+        self.run('push', src, dst)
+
+
+def check_phone(adb):
+    state = subprocess.run(adb.base + ['get-state'], capture_output=True, text=True)
+    if state.stdout.strip() != 'device':
+        die('no phone found over adb. Connect it with USB and turn on developer mode '
+            '(Settings > About > Developer mode). ' + state.stderr.strip())
+    info = adb.shell('. /etc/os-release; echo "$VARIANT_ID $VERSION_ID"; uname -m; '
+                     'dpkg-query -W -f "\\${Version}" libgstreamer1.0-0').split('\n')
+    variant, arch, gst = info[0].strip(), info[1].strip(), info[2].strip()
+    if not variant.startswith('touch'):
+        die(f'this does not look like Ubuntu Touch ({variant})')
+    if not variant.endswith('24.04') or arch != 'aarch64' or not gst.startswith('1.24.'):
+        die(f'only Ubuntu Touch 24.04 on arm64 is supported for now (found {variant}, {arch}, '
+            f'GStreamer {gst})')
+
+
+def fetch_debs():
+    os.makedirs(CACHE, exist_ok=True)
+    paths = []
+    for url, sha in DEBS:
+        path = os.path.join(CACHE, os.path.basename(url))
+        if not os.path.exists(path) or hashlib.sha256(open(path, 'rb').read()).hexdigest() != sha:
+            say(f'downloading {os.path.basename(url)}')
+            data = urllib.request.urlopen(url, timeout=60).read()
+            if hashlib.sha256(data).hexdigest() != sha:
+                die(f'checksum mismatch for {url}')
+            with open(path + '.part', 'wb') as f:
+                f.write(data)
+            os.replace(path + '.part', path)
+        paths.append(path)
+    return paths
+
+
+def prepare_phone(adb):
+    adb.shell(f'mkdir -p {PHONE_DIR}/phone {PHONE_DIR}/debs')
+    for name in ('utcapture_server.py', 'v4l2enc.py'):
+        adb.push(os.path.join(PHONE_SRC, name), f'{PHONE_DIR}/phone/{name}')
+    if adb.shell(f'test -f {DEPS_STAMP} && echo yes', check=False).strip() != 'yes':
+        say('setting up GStreamer\'s Python bindings on the phone (once)')
+        for path in fetch_debs():
+            adb.push(path, f'{PHONE_DIR}/debs/')
+        adb.shell(f'cd {PHONE_DIR} && rm -rf root && mkdir root && '
+                  f'for d in debs/*.deb; do dpkg-deb -x "$d" root || exit 1; done && '
+                  f'rm -rf debs && touch {DEPS_STAMP}')
+
+
+def server_command(a):
+    env = (f'GI_TYPELIB_PATH={PHONE_DIR}/root/usr/lib/aarch64-linux-gnu/girepository-1.0 '
+           f'PYTHONPATH={PHONE_DIR}/root/usr/lib/python3/dist-packages')
+    args = ['--size', a.size, '--fps', str(a.fps), '--bitrate', str(a.bitrate), '--codec', a.codec,
+            '--port', str(a.port), '--listen', '0.0.0.0' if a.wifi else '127.0.0.1',
+            '--exit-on-stdin-eof']
+    if a.stamp:
+        args.append('--stamp')
+    if a.timing:
+        args.append('--timing')
+    if a.test_source:
+        args += ['--source', 'test']
+    return (f'echo PID $$; cd {PHONE_DIR} && exec env {env} python3 -u phone/utcapture_server.py '
+            + ' '.join(shlex.quote(x) for x in args))
+
+
+def phone_ip(adb):
+    out = adb.shell('ip -4 -o addr show wlan0', check=False)
+    for word in out.split():
+        if '/' in word and word[0].isdigit():
+            return word.split('/')[0]
+    die('the phone has no Wi-Fi address (is Wi-Fi on?)')
+
+
+def port_free(port):
+    with socket.socket() as s:
+        try:
+            s.bind(('127.0.0.1', port))
+            return True
+        except OSError:
+            return False
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Show or record the screen of an Ubuntu Touch phone.')
+    ap.add_argument('-s', '--serial', help='adb serial number, if several devices are connected')
+    ap.add_argument('--size', default='1080',
+                    help="capture size: 'full', a width such as 720 (keeps the aspect ratio), or WxH")
+    ap.add_argument('--fps', type=int, default=60)
+    ap.add_argument('--bitrate', type=float, default=16, help='Mbit/s (default 16)')
+    ap.add_argument('--codec', choices=['h264', 'hevc'], default='h264')
+    ap.add_argument('--port', type=int, default=27183)
+    ap.add_argument('--wifi', action='store_true',
+                    help='stream over Wi-Fi. Anyone on the network can then watch the stream!')
+    ap.add_argument('-r', '--record', metavar='FILE', help='record to FILE (.mkv, .mp4 or .ts)')
+    ap.add_argument('--no-display', action='store_true', help='do not open a window')
+    ap.add_argument('--window-height', type=int, default=960)
+    ap.add_argument('--stamp', action='store_true',
+                    help='draw a measurement stamp in the top-left corner (for spikes/m1/latency.py)')
+    ap.add_argument('--test-source', action='store_true',
+                    help='stream a moving test pattern instead of the screen (for tests)')
+    ap.add_argument('--timing', action='store_true', help='log how long each stage takes on the phone')
+    ap.add_argument('--version', action='version', version=f'utcapture {VERSION}')
+    a = ap.parse_args()
+    if a.no_display and not a.record:
+        say('serving only; connect a player to the stream yourself')
+
+    adb = Adb(a.serial)
+    check_phone(adb)
+    prepare_phone(adb)
+
+    if a.wifi:
+        url = f'tcp://{phone_ip(adb)}:{a.port}'
+        say(f'Wi-Fi mode: the stream is open to anyone on the network at {url}')
+    else:
+        if not port_free(a.port):
+            die(f'port {a.port} is in use on this PC; choose another with --port')
+        adb.run('forward', f'tcp:{a.port}', f'tcp:{a.port}')
+        url = f'tcp://127.0.0.1:{a.port}'
+
+    server = subprocess.Popen(adb.base + ['shell', server_command(a)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              start_new_session=True)
+    ready = threading.Event()
+    remote_pid = []
+
+    def pump():
+        for line in server.stdout:
+            line = line.rstrip()
+            if line.startswith('PID '):
+                remote_pid.append(line[4:])
+            elif line.startswith('READY'):
+                ready.set()
+                say('phone ready:', line[6:])
+            else:
+                print(line, file=sys.stderr, flush=True)
+        ready.set()
+    threading.Thread(target=pump, daemon=True).start()
+
+    stop = threading.Event()
+    for s in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, lambda *_: stop.set())
+
+    players = []
+    try:
+        if not ready.wait(30) or server.poll() is not None:
+            die('the phone server did not start (see the messages above)')
+        if a.record:
+            players.append(('recorder', subprocess.Popen(
+                ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', url, '-map', '0',
+                 '-c', 'copy', '-y', a.record], stdin=subprocess.DEVNULL, start_new_session=True)))
+            say(f'recording to {a.record}')
+        if not a.no_display:
+            players.append(('player', subprocess.Popen(
+                ['ffplay', '-hide_banner', '-loglevel', 'error', '-flags', 'low_delay', '-framedrop', '-probesize', '32', '-analyzeduration', '0',
+                 '-window_title', 'UTCapture', '-y', str(a.window_height), url],
+                stdin=subprocess.DEVNULL, start_new_session=True)))
+        say('press Ctrl+C to stop')
+        while not stop.is_set():
+            if server.poll() is not None:
+                say('the phone server stopped')
+                break
+            if players and all(p.poll() is not None for _, p in players):
+                break
+            stop.wait(0.3)
+    finally:
+        for name, p in players:
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)  # lets ffmpeg finish the file
+        for name, p in players:
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        if server.poll() is None:
+            try:
+                server.stdin.close()  # the server stops when its stdin closes
+            except OSError:
+                pass
+            try:
+                server.wait(8)
+            except subprocess.TimeoutExpired:
+                if remote_pid:
+                    adb.shell(f'kill {remote_pid[0]}', check=False)
+                server.kill()
+        if not a.wifi:
+            adb.run('forward', '--remove', f'tcp:{a.port}', check=False)
+        if a.record and os.path.exists(a.record):
+            say(f'saved {a.record} ({os.path.getsize(a.record) / 1e6:.1f} MB)')
+
+
+if __name__ == '__main__':
+    main()
