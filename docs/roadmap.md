@@ -1,0 +1,182 @@
+# UTCapture roadmap
+
+UTCapture streams the screen (and later the sound) of an Ubuntu Touch phone to a PC, in the spirit of
+scrcpy. It is meant for anyone running Ubuntu Touch, not only for one phone, and it is GPL software.
+
+Background and first measurements on the OnePlus Ace 5: [screen-capture.md](screen-capture.md).
+
+Status: M0 done (2026-12-04), see [m0/](m0/README.md). Next: M1.
+
+## Principles
+
+1. **Reuse before writing.** Capture comes from Mir. Encoding comes from GStreamer and the phone's hardware
+   encoder. Display, recording and the OBS route come from scrcpy's PC client, or from any ordinary player.
+   UTCapture is mostly the glue between them.
+2. **Nothing to install on the phone, at first.** Like scrcpy, the PC copies a small "server" to the phone
+   over adb and starts it. The user only has to turn on developer mode. An OpenStore app comes later.
+3. **Works over plain adb.** USB through `adb forward`, or TCP over Wi-Fi. No special USB networking modes.
+4. **Every device is different.** Capture and encoding are pluggable, detected at start, with a slow but
+   safe software fallback.
+
+## Licence
+
+**GPL-3.0-or-later.** Every planned dependency allows it:
+
+| Dependency | Licence | With GPL-3.0 |
+| --- | --- | --- |
+| scrcpy (PC client, protocol) | Apache-2.0 | Compatible with GPLv3 (not with GPLv2-only, so we do not choose GPLv2) |
+| GStreamer core and plugins | LGPL-2.1+ | Compatible |
+| FFmpeg (libavcodec) | LGPL-2.1+, GPL if built with x264 and similar | Compatible |
+| Mir client libraries | LGPL-3 / GPL-3 | Compatible |
+| libhybris | Apache-2.0 | Compatible with GPLv3 |
+| adb (Android platform tools) | Apache-2.0 | Called as a separate program, so no licence mixing |
+
+## Architecture
+
+```
+PHONE  (utcapture-server, started over adb)
+  capture backend      mir-screencast on /run/mir_socket (now) | wayland-screencopy (future Mir 2)
+        |
+  convert              RGBA -> NV12: GPU shader (goal) or CPU (fallback)
+        |
+  encoder backend      v4l2-dmabuf   (own V4L2 code, DMA-heap buffers: Ace 5 /dev/video33, M0 stage 2)
+                       v4l2h264enc   (GStreamer, for V4L2 drivers that support MMAP)
+                       amc-hybris    (Android codecs through libhybris: gst-hybris has decoders only today)
+                       openh264enc   (software fallback, low resolution only)
+        |
+  output format        scrcpy stream format   |   MPEG-TS
+        |
+  transport            TCP on localhost, reached by `adb forward` (USB) or directly (Wi-Fi)
+
+PC
+  utcapture (launcher) starts the server over adb, sets up the tunnel, then hands the stream to:
+    - scrcpy's own client: window, --record, --v4l2-sink (webcam device for OBS), audio
+    - or any player: ffplay, mpv, VLC, OBS "Media Source", GStreamer
+```
+
+### Why speak scrcpy's format
+
+scrcpy's PC client already does everything we want on the PC: low-latency window, recording to MP4/MKV,
+a virtual webcam (`--v4l2-sink`) for OBS, audio playback, and it runs on Linux, Windows and macOS. If the
+phone server sends its video and audio in scrcpy's format, we get all of that without writing a player.
+
+The catch: scrcpy documents its protocol as **internal**: it changes between versions, and the client
+checks that the server version matches its own
+([develop.md](https://github.com/Genymobile/scrcpy/blob/master/doc/develop.md)). The plan copes with that:
+
+- Support a **pinned list of scrcpy versions**, and test each new scrcpy release.
+- Always keep the **MPEG-TS output** as well. It is a stable, standard format that any player reads, so the
+  project never depends on scrcpy alone.
+- The scrcpy client normally pushes an Android `.jar` and starts it with `app_process`. We will make it start
+  our server instead with a thin **adb wrapper** that the launcher puts in front of the real adb (to check:
+  that the client lets us choose the adb program, through the `ADB` environment variable). If this proves
+  too fragile, the fallbacks are, in order: propose a "start a custom server" option to scrcpy upstream, then
+  a small fork of the client (Apache-2.0 code can live in a GPLv3 project).
+
+## Milestones
+
+### M0: Prove it works by hand: done (2026-12-04)
+
+**Done when:** a 60-second, 1080p-class, 60 fps H.264 file plays on the PC, and the cost on the phone is
+written down.
+
+Result ([m0/](m0/README.md)): 60 s at 1080x2376, 58 fps average, hardware H.264, about 1.2 CPU cores and
+10 points of GPU. GStreamer's `v4l2h264enc` does not work on this phone; a small script driving V4L2 with
+DMA-heap buffers does. Capture must use `/run/mir_socket`.
+
+### M1: First stream, two scripts (version 0.1)
+
+- Phone script: the M0 chain (`spikes/m0/`), with the encoder's H.264 output put into MPEG-TS
+  (`h264parse ! mpegtsmux`) and served on a localhost TCP port. Keeps the screen on while running.
+- PC script: copies the phone script and the GStreamer tools over adb, runs `adb forward`, opens `ffplay`
+  (or prints the URL for OBS's Media Source).
+- Settings: size, frame rate, bitrate. Clean stop on Ctrl+C on the PC.
+
+**Done when:** one command on the PC shows the phone's screen live, over USB and over Wi-Fi, and the delay
+and dropped frames are measured.
+
+### M2: The real phone server
+
+A small native program, `utcapture-server`, written in **Rust**, with a minimal binding to Mir's client
+library, its own V4L2 encoder code (candidate: the `v4l2r` crate) and `gstreamer-rs` where GStreamer helps
+(muxing, audio, fallback encoders).
+
+- Capture inside the process with the Mir client library (`mir_screencast`) on `/run/mir_socket`, not
+  through a pipe. Applies the `GLIBC_TUNABLES` fix itself by restarting with the variable set.
+- Colour conversion on the GPU, ideally rendering NV12 straight into the encoder's dmabufs (no CPU copy).
+  First question: can our own EGL context on libhybris read Mir's screencast buffer?
+- Real capture timestamps on every frame (M0's file played 3% fast without them).
+- Encoder detection: try the hardware encoders in order, fall back to software, report what was chosen.
+- Screen rotation: follow the phone's orientation, or let the PC rotate.
+- Command-line options and a `--probe` mode that prints what the device supports (for bug reports).
+- Built for Ubuntu Touch 24.04 arm64, cross-compiled against the 24.04 system libraries (GStreamer 1.24,
+  Mir 1.8).
+
+**Done when:** the M1 PC script works with the native server on the Ace 5 and on at least one other device
+with a different encoder path.
+
+### M3: scrcpy as the PC client
+
+- Server option to write scrcpy's video stream format (device name, codec header, per-frame header).
+- PC launcher `utcapture` (Python, standard library only): starts scrcpy with the adb wrapper, passes
+  through scrcpy's options (`--record`, `--v4l2-sink`, `--max-size`, `--max-fps`, `--video-bit-rate`).
+- Test matrix of the supported scrcpy versions.
+
+**Done when:** `utcapture --record=out.mkv` records the phone, and `utcapture --v4l2-sink=/dev/video10`
+appears in OBS as a camera.
+
+### M4: Sound
+
+- Phone: record the PulseAudio monitor of the speaker output with `pulsesrc`, encode to Opus.
+- Send it as scrcpy's audio stream, and as a second track in MPEG-TS.
+- Keep sound and picture in sync: both use the same clock for timestamps.
+
+**Done when:** a recording made with M3 has sound in sync with the picture over 10 minutes.
+
+### M5: Public release (version 1.0)
+
+- Packages for the PC: a Debian package and a Flatpak or AppImage (the launcher plus the prebuilt phone
+  servers). scrcpy comes from the user's distribution.
+- User guide: turn on developer mode, connect, first stream, OBS setup, troubleshooting.
+- Device list: which phones work, with which encoder, filled from `--probe` reports.
+- Continuous integration: build every phone server variant, run the PC launcher's tests.
+- Issue templates that ask for the `--probe` output.
+
+### Later
+
+| Item | Notes |
+| --- | --- |
+| Wayland screen copy backend | UBports is moving Lomiri to current Mir (2.x), which has no Mir client library but does offer `zwlr_screencopy_manager_v1` ([Mir docs](https://canonical.com/mir/docs/stable/configuring/how-to/enable-screencasting/)). Whether Lomiri turns it on is not known yet. This is the path once mirscreencast is gone. |
+| OpenStore app | A click with a start/stop button for Wi-Fi streaming without adb on the PC. Needs an unconfined app, so OpenStore review. |
+| Control from the PC | Touch and keyboard from the PC, through scrcpy's control channel. Needs a way to inject input on Lomiri (uinput needs extra rights). Research first. |
+| Windows and macOS PCs | Mostly free with the scrcpy route: the launcher is Python and scrcpy runs there. Test and document. |
+| H.265 | If the encoder offers it and scrcpy accepts it, for better quality at the same bitrate. |
+
+## Contributions upstream
+
+- Report the `GLIBC_TUNABLES` fix for `mirscreencast` on libhybris devices to UBports, and that the trusted
+  Lomiri socket gives black frames (only `/run/mir_socket` works).
+- Report to GStreamer: `v4l2h264enc` probes frame intervals only at the largest size (limits Qualcomm's
+  encoder to 29 fps), and cannot drive an encoder that supports only imported DMABUF.
+- Encoder support in `gst-hybris` (Android codecs through libhybris) would help every Halium phone.
+- If the adb wrapper is fragile, propose a supported "custom server" option to scrcpy.
+- Device findings (which encoder works on which port) go back to the port maintainers.
+
+## Risks
+
+| Risk | What we do |
+| --- | --- |
+| scrcpy changes its protocol | Pinned version list, tests per release, MPEG-TS output always available. |
+| Copying and converting 60 frames a second costs too much | Scale down before converting, GL conversion, or an encoder that takes RGBA. Measured in M0. |
+| Many ports have no V4L2 encoder, or one that needs special buffers | Several encoder backends with probing (see Architecture), software fallback at lower resolution. |
+| mirscreencast disappears with Lomiri on Mir 2 | Pluggable capture, Wayland screen copy backend. |
+| Ubuntu Touch versions ship different GStreamer versions | 24.04 only for now; one server build per base if more are added. |
+
+## Decisions (2026-12-04)
+
+1. **Server language: Rust**, with `gstreamer-rs` for the pipeline. Mir's client library is C, so the
+   capture backend needs a small hand-written binding (only the screencast calls).
+2. **First PC target: MPEG-TS** for ffplay and OBS (M1), scrcpy second (M3).
+3. **Ubuntu Touch 24.04 only (arm64)** for now. 20.04 is not supported until someone with a 20.04 device
+   can test it.
+4. **Name: UTCapture.**
